@@ -16,7 +16,8 @@ jobs:
     # Comes with the version of tree that tests/compat.rs compares against.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # This is a SHA-256 repository, which versions before 6 cannot check out.
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y tree
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --check
