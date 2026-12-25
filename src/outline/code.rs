@@ -8,16 +8,18 @@ use std::ops::Range;
 
 use ast_grep_language::SupportLang;
 
-use super::{Kind, Node, Symbol, last_line};
+use super::{Kind, Node, Symbol, languages, last_line};
 
 /// How many levels of syntax to look through. Real code stays far below this;
 /// it keeps generated or malicious files from exhausting the stack.
 const MAX_NESTING: usize = 200;
 
 /// What to do with a syntax node.
-enum Step<'t> {
+pub(super) enum Step<'t> {
     /// It defines these.
     Define(Vec<Def<'t>>),
+    /// It defines this, or is a further part of the definition just before it.
+    Continue(Def<'t>),
     /// Look at its children.
     Enter,
     /// Look at its children, whose signatures start where this node does. This
@@ -26,23 +28,27 @@ enum Step<'t> {
     Skip,
 }
 
-struct Def<'t> {
-    kind: Kind,
+pub(super) struct Def<'t> {
+    pub kind: Kind,
     name: String,
     node: Node<'t>,
     /// Where a shared keyword is that belongs in front of the signature, for
     /// definitions such as the `B` in `const A = 1, B = 2`.
     head: Option<Range<usize>>,
-    signature: Range<usize>,
+    pub signature: Range<usize>,
     /// Text to add to the signature, when the name comes after the body.
     suffix: Option<String>,
     /// What to search for nested definitions.
     body: Option<Node<'t>>,
+    /// The type it belongs to, if that is not the enclosing symbol.
+    pub owner: Option<String>,
+    /// Whether to only show it with `--detail`.
+    pub is_detail: bool,
 }
 
 impl<'t> Def<'t> {
     /// A definition whose signature is all of `node`.
-    fn new(kind: Kind, name: impl Into<String>, node: &Node<'t>) -> Self {
+    pub fn new(kind: Kind, name: impl Into<String>, node: &Node<'t>) -> Self {
         Def {
             kind,
             name: name.into(),
@@ -51,34 +57,36 @@ impl<'t> Def<'t> {
             node: node.clone(),
             suffix: None,
             body: None,
+            owner: None,
+            is_detail: kind.is_detail(),
         }
     }
 
     /// Named after its `name` field, with a signature that stops at the `body`
     /// field.
-    fn named(kind: Kind, node: &Node<'t>) -> Self {
+    pub fn named(kind: Kind, node: &Node<'t>) -> Self {
         Def::new(kind, field_text(node, "name"), node).until(node.field("body"))
     }
 
     /// Ends the signature where `node` starts.
-    fn until(mut self, node: Option<Node<'t>>) -> Self {
+    pub fn until(mut self, node: Option<Node<'t>>) -> Self {
         if let Some(node) = node {
             self.signature.end = self.signature.end.min(node.range().start);
         }
         self
     }
 
-    fn containing(mut self, body: Option<Node<'t>>) -> Self {
+    pub fn containing(mut self, body: Option<Node<'t>>) -> Self {
         self.body = body;
         self
     }
 
-    fn after(mut self, head: Range<usize>) -> Self {
+    pub fn after(mut self, head: Range<usize>) -> Self {
         self.head = Some(head);
         self
     }
 
-    fn step(self) -> Step<'t> {
+    pub fn step(self) -> Step<'t> {
         Step::Define(vec![self])
     }
 }
@@ -86,16 +94,21 @@ impl<'t> Def<'t> {
 /// Decorators are often child nodes of what they decorate; skip them.
 fn signature_start(node: &Node) -> usize {
     node.children()
-        .find(|c| !matches!(c.kind().as_ref(), "decorator" | "comment"))
+        .find(|c| {
+            !matches!(
+                c.kind().as_ref(),
+                "decorator" | "comment" | "attribute_list" | "preproc_if_in_attribute_list"
+            )
+        })
         .map_or(node.range().start, |c| c.range().start)
 }
 
-fn field_text(node: &Node, field: &str) -> String {
+pub(super) fn field_text(node: &Node, field: &str) -> String {
     node.field(field)
         .map_or(String::new(), |n| one_line(&n.text()))
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -136,9 +149,20 @@ impl Extractor<'_> {
                 SupportLang::Go => go(&child),
                 SupportLang::Java => java(&child),
                 SupportLang::C | SupportLang::Cpp => c(&child, owner),
-                _ => Step::Skip,
+                _ => languages::classify(self.lang, &child, owner),
             };
             match step {
+                Step::Continue(def) => {
+                    let symbol = self.symbol(def, wrapper, nesting);
+                    match out.last_mut() {
+                        Some(last) if last.name == symbol.name => {
+                            last.lines.1 = symbol.lines.1;
+                            last.extent.end = symbol.extent.end;
+                            last.node.end = symbol.node.end;
+                        }
+                        _ => out.push(symbol),
+                    }
+                }
                 Step::Define(defs) => {
                     out.extend(
                         defs.into_iter()
@@ -193,6 +217,11 @@ impl Extractor<'_> {
             signature: text,
             lines: (first_line, last_line(&def.node)),
             children,
+            context: false,
+            doc: None,
+            body: None,
+            owner: def.owner,
+            is_detail: def.is_detail,
             extent: start.min(node.start)..node.end,
             node,
             matched: false,
@@ -278,7 +307,7 @@ fn join_lines(text: &str) -> String {
 }
 
 /// Functions are methods when defined inside a type.
-fn function_kind(owner: Option<Kind>) -> Kind {
+pub(super) fn function_kind(owner: Option<Kind>) -> Kind {
     match owner {
         None | Some(Kind::Module) => Kind::Function,
         Some(_) => Kind::Method,
@@ -506,7 +535,15 @@ fn go<'t>(node: &Node<'t>) -> Step<'t> {
     };
     match node.kind().as_ref() {
         "function_declaration" => Def::named(Kind::Function, node).step(),
-        "method_declaration" | "method_elem" => Def::named(Kind::Method, node).step(),
+        "method_declaration" | "method_elem" => {
+            let mut def = Def::named(Kind::Method, node);
+            // `(s *Server[T])` belongs to `Server`.
+            def.owner = node.field("receiver").and_then(|receiver| {
+                let ty = receiver.dfs().find(|n| n.kind() == "type_identifier")?;
+                Some(one_line(&ty.text()))
+            });
+            def.step()
+        }
         "type_declaration" => specs(&|spec| {
             let ty = spec.field("type");
             let is = |kind| ty.as_ref().is_some_and(|t| t.kind() == kind);
@@ -644,10 +681,12 @@ fn c<'t>(node: &Node<'t>, owner: Option<Kind>) -> Step<'t> {
             let initializers = node
                 .children()
                 .find(|c| c.kind() == "field_initializer_list");
-            Def::new(kind, name, node)
+            let owner = name.rsplit_once("::").map(|(owner, _)| owner.to_owned());
+            let mut def = Def::new(kind, name, node)
                 .until(node.field("body"))
-                .until(initializers)
-                .step()
+                .until(initializers);
+            def.owner = owner;
+            def.step()
         }
         "declaration" | "field_declaration" => {
             if inline_type().is_some() {

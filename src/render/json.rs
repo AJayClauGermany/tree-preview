@@ -1,7 +1,6 @@
 //! `-J`
 
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 
 use super::{Renderer, join, meta, trim_slashes, type_name};
 use crate::entry::{Entry, Totals};
@@ -14,19 +13,22 @@ impl Renderer<'_> {
         roots: &[Entry],
         totals: &Totals,
     ) -> io::Result<()> {
-        writeln!(out, "[")?;
+        let newline = self.newline();
+        write!(out, "[{newline}")?;
         for (i, root) in roots.iter().enumerate() {
             let path = if self.opts.full_path {
-                trim_slashes(root.name.as_bytes())
+                trim_slashes(root.name.as_encoded_bytes())
             } else {
-                root.name.as_bytes()
+                root.name.as_encoded_bytes()
             };
-            self.json_entry(out, root, path, path, 1)?;
-            writeln!(out, "{}", if i + 1 < roots.len() { "," } else { "" })?;
+            self.json_entry(out, root, path, path, 0)?;
+            let comma = if i + 1 < roots.len() { "," } else { "" };
+            write!(out, "{comma}{newline}")?;
         }
         if !self.opts.no_report {
-            writeln!(out, ",")?;
-            write!(out, "  {{\"type\":\"report\"")?;
+            write!(out, ",")?;
+            self.indent(out, 0)?;
+            write!(out, "{{\"type\":\"report\"")?;
             if self.opts.du {
                 write!(out, ",\"size\":{}", totals.size)?;
             }
@@ -34,14 +36,12 @@ impl Renderer<'_> {
             if !self.opts.dirs_only {
                 write!(out, ",\"files\":{}", totals.files)?;
             }
-            if self.opts.outline.is_some() {
+            if self.counts_symbols() {
                 write!(out, ",\"symbols\":{}", totals.symbols)?;
             }
-            writeln!(out, "}}")?;
-        } else {
-            writeln!(out)?;
+            write!(out, "}}")?;
         }
-        writeln!(out, "]")
+        writeln!(out, "{newline}]")
     }
 
     fn json_entry(
@@ -52,17 +52,36 @@ impl Renderer<'_> {
         path: &[u8],
         depth: usize,
     ) -> io::Result<()> {
-        indent(out, depth)?;
+        self.indent(out, depth)?;
         write!(
             out,
             "{{\"type\":\"{}\",\"name\":{}",
             type_name(entry.file_type),
             string(shown)
         )?;
+        if !entry.info.is_empty() {
+            write!(
+                out,
+                ",\"info\":{}",
+                string(entry.info.join("\n").as_bytes())
+            )?;
+        }
         if let Some(link) = &entry.link {
-            write!(out, ",\"target\":{}", string(link.target.as_bytes()))?;
+            write!(
+                out,
+                ",\"target\":{}",
+                string(link.target.as_encoded_bytes())
+            )?;
         }
         self.json_meta(out, entry)?;
+        if let Some(doc) = &entry.doc {
+            write!(out, ",\"doc\":{}", string(doc.as_bytes()))?;
+        }
+        if let Some(summary) = &entry.summary {
+            let names: Vec<_> = summary.names.iter().map(|n| string(n.as_bytes())).collect();
+            let (lines, names) = (summary.lines, names.join(","));
+            write!(out, ",\"lines\":{lines},\"symbols\":[{names}]")?;
+        }
 
         if entry.children.is_empty() && entry.symbols.is_empty() && entry.error.is_none() {
             return write!(out, "}}");
@@ -74,21 +93,21 @@ impl Renderer<'_> {
             first = false;
         }
         for symbol in &entry.symbols {
-            separate(out, &mut first)?;
-            json_symbol(out, symbol, depth + 1)?;
+            self.separate(out, &mut first)?;
+            self.json_symbol(out, symbol, depth + 1)?;
         }
         for child in &entry.children {
-            separate(out, &mut first)?;
-            let child_path = join(path, child.name.as_bytes());
+            self.separate(out, &mut first)?;
+            let child_path = join(path, child.name.as_encoded_bytes());
             let shown = if self.opts.full_path {
                 &child_path
             } else {
-                child.name.as_bytes()
+                child.name.as_encoded_bytes()
             };
             self.json_entry(out, child, shown, &child_path, depth + 1)?;
         }
-        writeln!(out)?;
-        indent(out, depth)?;
+        write!(out, "{}", self.newline())?;
+        self.indent(out, depth)?;
         write!(out, "]}}")
     }
 
@@ -113,11 +132,11 @@ impl Renderer<'_> {
             )?;
         }
         if o.user {
-            let user = string(self.names.user(m.uid).as_bytes());
+            let user = string(self.names.user(m.uid).as_encoded_bytes());
             write!(out, ",\"user\":{user}")?;
         }
         if o.group {
-            let group = string(self.names.group(m.gid).as_bytes());
+            let group = string(self.names.group(m.gid).as_encoded_bytes());
             write!(out, ",\"group\":{group}")?;
         }
         if o.human {
@@ -130,44 +149,49 @@ impl Renderer<'_> {
             write!(out, ",\"size\":{}", m.size)?;
         }
         if o.date {
-            write!(out, ",\"time\":{}", string(self.time(m).as_bytes()))?;
+            write!(out, ",\"time\":{}", string(self.time(m).as_encoded_bytes()))?;
         }
         Ok(())
     }
-}
 
-fn json_symbol(out: &mut impl Write, symbol: &Symbol, depth: usize) -> io::Result<()> {
-    indent(out, depth)?;
-    write!(
-        out,
-        "{{\"type\":\"symbol\",\"kind\":\"{}\",\"name\":{},\"signature\":{},\"start\":{},\"end\":{}",
-        symbol.kind.name(),
-        string(symbol.name.as_bytes()),
-        string(symbol.signature.as_bytes()),
-        symbol.lines.0,
-        symbol.lines.1,
-    )?;
-    if !symbol.children.is_empty() {
-        write!(out, ",\"contents\":[")?;
-        let mut first = true;
-        for child in &symbol.children {
-            separate(out, &mut first)?;
-            json_symbol(out, child, depth + 1)?;
+    fn json_symbol(&self, out: &mut impl Write, symbol: &Symbol, depth: usize) -> io::Result<()> {
+        self.indent(out, depth)?;
+        write!(
+            out,
+            "{{\"type\":\"symbol\",\"kind\":\"{}\",\"name\":{},\"signature\":{},\"start\":{},\"end\":{}",
+            symbol.kind.name(),
+            string(symbol.name.as_bytes()),
+            string(symbol.signature.as_bytes()),
+            symbol.lines.0,
+            symbol.lines.1,
+        )?;
+        if symbol.context {
+            write!(out, ",\"context\":true")?;
         }
-        writeln!(out)?;
-        indent(out, depth)?;
-        write!(out, "]")?;
+        if let Some(doc) = &symbol.doc {
+            write!(out, ",\"doc\":{}", string(doc.as_bytes()))?;
+        }
+        if let Some(body) = &symbol.body {
+            write!(out, ",\"body\":{}", string(body.join("\n").as_bytes()))?;
+        }
+        if !symbol.children.is_empty() {
+            write!(out, ",\"contents\":[")?;
+            let mut first = true;
+            for child in &symbol.children {
+                self.separate(out, &mut first)?;
+                self.json_symbol(out, child, depth + 1)?;
+            }
+            write!(out, "{}", self.newline())?;
+            self.indent(out, depth)?;
+            write!(out, "]")?;
+        }
+        write!(out, "}}")
     }
-    write!(out, "}}")
-}
 
-fn separate(out: &mut impl Write, first: &mut bool) -> io::Result<()> {
-    let comma = if std::mem::take(first) { "" } else { "," };
-    writeln!(out, "{comma}")
-}
-
-fn indent(out: &mut impl Write, depth: usize) -> io::Result<()> {
-    write!(out, "{:width$}", "", width = depth * 2)
+    fn separate(&self, out: &mut impl Write, first: &mut bool) -> io::Result<()> {
+        let comma = if std::mem::take(first) { "" } else { "," };
+        write!(out, "{comma}{}", self.newline())
+    }
 }
 
 /// A quoted JSON string. Bytes that are not UTF-8 cannot be represented and

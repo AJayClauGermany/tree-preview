@@ -3,26 +3,38 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use crate::cli::{Options, SortBy};
+use crate::cli::{ListFormat, Options, SortBy};
 use crate::entry::{Entry, FileType, Link, Meta};
+use crate::info::InfoFile;
 use crate::pattern::Pattern;
-use crate::sys;
+use crate::sys::{self, SortKey};
+
+/// The rules of an ignore file.
+struct Ignore {
+    rules: Gitignore,
+    /// Whether the rules are for absolute paths, since they come from above the
+    /// directory that is being listed.
+    is_above: bool,
+}
 
 pub struct Walker<'o> {
     opts: &'o Options,
     include: Vec<Pattern>,
     exclude: Vec<Pattern>,
     /// Ignore rules in effect, innermost last.
-    ignores: Vec<Gitignore>,
+    ignores: Vec<Ignore>,
+    /// The `.info` files in effect, innermost last.
+    infos: Vec<InfoFile>,
+    /// The directory being listed, as typed and as an absolute path.
+    root: (PathBuf, PathBuf),
     /// Directories already listed, to avoid following links in circles.
     visited: HashSet<(u64, u64)>,
     root_device: u64,
@@ -41,6 +53,8 @@ impl<'o> Walker<'o> {
             include: compile(&opts.include),
             exclude: compile(&opts.exclude),
             ignores: Vec::new(),
+            infos: Vec::new(),
+            root: Default::default(),
             visited: HashSet::new(),
             root_device: 0,
         }
@@ -53,25 +67,36 @@ impl<'o> Walker<'o> {
             ..Entry::default()
         };
         let root_meta = fs::symlink_metadata(root).ok();
-        if self.opts.from_file {
-            match read_paths(root) {
+        if let Some(format) = self.opts.from_file {
+            match read_list(root) {
                 Ok(list) => {
                     // What is shown is the file with the list, or for standard
                     // input the current directory.
-                    entry.meta = root_meta.as_ref().map(Meta::from).unwrap_or_default();
+                    if let Some(meta) = &root_meta {
+                        entry.meta = sys::meta(&entry.path, meta);
+                    }
                     entry.file_type = entry.meta.file_type();
-                    entry.children = parse_paths(&list);
+                    entry.children = match format {
+                        ListFormat::Paths => parse_paths(&list, self.opts.list_links),
+                        ListFormat::Tabs => parse_tabs(&list, self.opts.list_links),
+                    };
                 }
                 Err(_) => {
+                    eprintln!(
+                        "tree-preview: Error opening {} for reading.",
+                        root.display()
+                    );
                     entry.error = Some("error opening dir".into());
                     return entry;
                 }
             }
         } else if let Some(meta) = root_meta {
-            entry.meta = Meta::from(&meta);
+            entry.meta = sys::meta(&entry.path, &meta);
             entry.file_type = entry.meta.file_type();
             let resolved = fs::metadata(root).ok();
-            self.root_device = resolved.as_ref().map_or(0, |m| Meta::from(m).device);
+            self.root_device = resolved
+                .as_ref()
+                .map_or(0, |m| sys::meta(&entry.path, m).device);
             let is_file = resolved.is_some_and(|m| !m.is_dir());
             if is_file && self.opts.outline.is_some() {
                 // tree has nothing to say about plain files, but we do.
@@ -79,29 +104,73 @@ impl<'o> Walker<'o> {
             }
         }
 
+        let absolute = fs::canonicalize(root).unwrap_or_default();
+        self.root = (entry.path.clone(), absolute);
+        if self.opts.gitignore && self.opts.from_file.is_none() {
+            self.load_ignore_files_above();
+        }
         for file in &self.opts.gitfiles {
-            self.ignores
-                .push(load_ignore_file(&entry.path, Path::new(file)));
+            self.ignores.push(Ignore {
+                rules: load_ignore_file(&entry.path, Path::new(file)),
+                is_above: false,
+            });
+        }
+        for file in &self.opts.info_files {
+            match InfoFile::load(Path::new(file), &entry.path) {
+                Some(info) => self.infos.push(info),
+                None => eprintln!("tree-preview: Could not load infofile"),
+            }
+        }
+        if self.opts.info && self.opts.from_file.is_none() && !entry.path.join(".info").is_file() {
+            self.infos.extend(InfoFile::above(&self.root.1));
         }
         self.list(&mut entry, 1, false);
         self.ignores.clear();
+        self.infos.clear();
         entry
     }
 
+    /// Finds the `.gitignore` files of the repository that the listed directory
+    /// is somewhere inside of.
+    fn load_ignore_files_above(&mut self) {
+        let mut files = Vec::new();
+        for dir in self.root.1.ancestors() {
+            if dir != self.root.1 {
+                files.push((dir, dir.join(".gitignore")));
+            }
+            // In worktrees and submodules it is a file.
+            if dir.join(".git").exists() {
+                files.push((dir, dir.join(".git/info/exclude")));
+                break;
+            }
+        }
+        // Outside of a repository, there may be none that apply.
+        for (dir, file) in files.into_iter().rev() {
+            if file.is_file() {
+                self.ignores.push(Ignore {
+                    rules: load_ignore_file(dir, &file),
+                    is_above: true,
+                });
+            }
+        }
+    }
+
     /// Fills in the children of `dir`, which are `depth` levels deep.
-    fn list(&mut self, dir: &mut Entry, depth: usize, dir_matched: bool) {
+    ///
+    /// `is_matched` tells that `-P` does not apply to them, because it already
+    /// matched a directory they are in.
+    fn list(&mut self, dir: &mut Entry, depth: usize, is_matched: bool) {
         if self.opts.level.is_some_and(|level| depth > level) {
             dir.children.clear();
             return;
         }
-        let children = if self.opts.from_file {
-            std::mem::take(&mut dir.children)
-        } else {
+        let is_real = self.opts.from_file.is_none();
+        let children = if is_real {
             if self.opts.follow_links
                 && let Ok(meta) = fs::metadata(&dir.path)
             {
-                let meta = Meta::from(&meta);
-                self.visited.insert((meta.device, meta.inode));
+                let meta = sys::meta(&dir.path, &meta);
+                self.visited.insert(sys::identity(&dir.path, &meta));
             }
             match read_dir(&dir.path) {
                 Ok(children) => children,
@@ -110,18 +179,31 @@ impl<'o> Walker<'o> {
                     return;
                 }
             }
+        } else {
+            std::mem::take(&mut dir.children)
         };
+        let is_matched = is_matched
+            || self.opts.needs_full_tree()
+                && (is_real || depth > 1)
+                && self.is_included(&dir.path, true);
 
-        let ignores = self.ignores.len();
-        if self.opts.gitignore && !self.opts.from_file {
+        let (ignores, infos) = (self.ignores.len(), self.infos.len());
+        if self.opts.gitignore && is_real {
             let file = dir.path.join(".gitignore");
             if file.is_file() {
-                self.ignores.push(load_ignore_file(&dir.path, &file));
+                self.ignores.push(Ignore {
+                    rules: load_ignore_file(&dir.path, &file),
+                    is_above: false,
+                });
             }
+        }
+        if self.opts.info && is_real {
+            self.infos
+                .extend(InfoFile::load(&dir.path.join(".info"), &dir.path));
         }
         let mut children: Vec<Entry> = children
             .into_iter()
-            .filter(|child| self.is_listed(child, depth, dir_matched))
+            .filter(|child| self.is_listed(child, is_matched))
             .collect();
 
         if let Some(limit) = self.opts.file_limit
@@ -134,24 +216,41 @@ impl<'o> Walker<'o> {
         } else {
             sort(&mut children, self.opts);
             for child in &mut children {
-                self.descend(child, depth);
+                if !self.infos.is_empty() {
+                    child.info = self.info_for(child);
+                }
+                self.descend(child, depth, is_matched);
+                if self.opts.condense {
+                    condense(child);
+                }
             }
             // Without files to go by, every directory would seem empty.
             if self.opts.prune && !self.opts.dirs_only {
-                children.retain(|c| !c.is_dir() || !c.children.is_empty());
+                children.retain(|c| {
+                    !c.is_dir()
+                        || !c.children.is_empty()
+                        || c.error.is_some()
+                        || !self.include.is_empty()
+                            && (self.opts.match_dirs || !is_real)
+                            && self.is_included(Path::new(&c.name), true)
+                });
             }
             dir.children = children;
         }
         self.ignores.truncate(ignores);
+        self.infos.truncate(infos);
     }
 
-    fn descend(&mut self, child: &mut Entry, depth: usize) {
+    fn descend(&mut self, child: &mut Entry, depth: usize, is_matched: bool) {
         if !self.is_walkable(child) {
             return;
         }
         let meta = child.link.as_ref().and_then(|l| l.meta);
+        // Not a problem where we would not go any deeper anyway.
+        let is_deepest = self.opts.level.is_some_and(|level| depth >= level);
         if let Some(target) = meta
-            && self.visited.contains(&(target.device, target.inode))
+            && !is_deepest
+            && self.visited.contains(&sys::identity(&child.path, &target))
         {
             child.error = Some("recursive, not followed".into());
             return;
@@ -160,10 +259,21 @@ impl<'o> Walker<'o> {
         if self.opts.one_filesystem && device != self.root_device {
             return;
         }
-        let matched = self.opts.match_dirs
-            && !self.include.is_empty()
-            && matches_any(&self.include, &child.name, true);
-        self.list(child, depth + 1, matched);
+        self.list(child, depth + 1, is_matched);
+    }
+
+    fn info_for(&self, entry: &Entry) -> Vec<String> {
+        let relative = entry.path.strip_prefix(&self.root.0);
+        let absolute = self.root.1.join(relative.unwrap_or(&entry.path));
+        self.infos
+            .iter()
+            .rev()
+            .find_map(|file| file.find(&entry.path, &absolute, entry.is_dir()))
+            .unwrap_or_default()
+    }
+
+    fn is_included(&self, path: &Path, is_dir: bool) -> bool {
+        matches_any(&self.include, path.as_os_str(), is_dir)
     }
 
     /// Whether to look for children in an entry.
@@ -171,29 +281,36 @@ impl<'o> Walker<'o> {
         entry.file_type == FileType::Dir || self.opts.follow_links && entry.is_dir()
     }
 
-    fn is_listed(&self, entry: &Entry, depth: usize, parent_matched: bool) -> bool {
+    fn is_listed(&self, entry: &Entry, parent_matched: bool) -> bool {
         let o = self.opts;
         let is_dir = self.is_walkable(entry);
-        // tree lists the top level of --fromfile in full.
-        let show_hidden = o.all || o.from_file && depth == 1;
-        if !show_hidden && entry.name.as_bytes().starts_with(b".") {
+        // On Windows, names starting with a dot are nothing special.
+        let is_hidden =
+            entry.meta.is_hidden || !o.dos && entry.name.as_encoded_bytes().starts_with(b".");
+        if is_hidden && !o.all {
             return false;
         }
         if o.dirs_only && !entry.is_dir() {
             return false;
         }
-        if matches_any(&self.exclude, &entry.name, is_dir) || self.is_ignored(entry, is_dir) {
+        let path = entry.path.as_os_str();
+        if matches_any(&self.exclude, path, is_dir) || self.is_ignored(entry, is_dir) {
             return false;
         }
-        is_dir
-            || parent_matched
-            || self.include.is_empty()
-            || matches_any(&self.include, &entry.name, is_dir)
+        is_dir || parent_matched || self.include.is_empty() || self.is_included(&entry.path, is_dir)
     }
 
     fn is_ignored(&self, entry: &Entry, is_dir: bool) -> bool {
-        for rules in self.ignores.iter().rev() {
-            match rules.matched(&entry.path, is_dir) {
+        for ignore in self.ignores.iter().rev() {
+            let matched = if ignore.is_above {
+                let Ok(relative) = entry.path.strip_prefix(&self.root.0) else {
+                    continue;
+                };
+                ignore.rules.matched(self.root.1.join(relative), is_dir)
+            } else {
+                ignore.rules.matched(&entry.path, is_dir)
+            };
+            match matched {
                 Match::Ignore(_) => return true,
                 Match::Whitelist(_) => return false,
                 Match::None => {}
@@ -203,8 +320,23 @@ impl<'o> Walker<'o> {
     }
 }
 
-fn matches_any(patterns: &[Pattern], name: &OsStr, is_dir: bool) -> bool {
-    patterns.iter().any(|p| p.matches(name, is_dir))
+/// Merges directories that only contain another directory with it.
+fn condense(entry: &mut Entry) {
+    while let [child] = &entry.children[..]
+        && child.is_dir()
+    {
+        let child = entry.children.remove(0);
+        entry.name.push(OsStr::new(std::path::MAIN_SEPARATOR_STR));
+        entry.name.push(&child.name);
+        entry.condensed += 1 + child.condensed;
+        entry.path = child.path;
+        entry.children = child.children;
+        entry.error = child.error;
+    }
+}
+
+fn matches_any(patterns: &[Pattern], path: &OsStr, is_dir: bool) -> bool {
+    patterns.iter().any(|p| p.matches(path, is_dir))
 }
 
 fn load_ignore_file(base: &Path, file: &Path) -> Gitignore {
@@ -225,11 +357,11 @@ fn read_dir(dir: &Path) -> io::Result<Vec<Entry>> {
         let path = item.path();
         // The file may have been deleted since the directory was read.
         let Ok(meta) = item.metadata() else { continue };
-        let meta = Meta::from(&meta);
+        let meta = sys::meta(&path, &meta);
         let file_type = meta.file_type();
         let link = (file_type == FileType::Link).then(|| Link {
             target: fs::read_link(&path).unwrap_or_default().into_os_string(),
-            meta: fs::metadata(&path).ok().as_ref().map(Meta::from),
+            meta: fs::metadata(&path).ok().map(|m| sys::meta(&path, &m)),
         });
         entries.push(Entry {
             name: item.file_name(),
@@ -244,7 +376,7 @@ fn read_dir(dir: &Path) -> io::Result<Vec<Entry>> {
 }
 
 /// Reads the `--fromfile` input, where `.` stands for standard input.
-fn read_paths(file: &OsStr) -> io::Result<Vec<u8>> {
+fn read_list(file: &OsStr) -> io::Result<Vec<u8>> {
     if file == "." {
         let mut list = Vec::new();
         io::stdin().read_to_end(&mut list)?;
@@ -254,78 +386,151 @@ fn read_paths(file: &OsStr) -> io::Result<Vec<u8>> {
     }
 }
 
+/// A tree that entries can be looked up in while it is being built.
+#[derive(Default)]
+struct ListNode {
+    entry: Entry,
+    children: Vec<ListNode>,
+    index: HashMap<OsString, usize>,
+}
+
+impl ListNode {
+    fn child(&mut self, name: OsString, path: PathBuf) -> &mut ListNode {
+        let i = *self.index.entry(name.clone()).or_insert_with(|| {
+            self.children.push(ListNode {
+                entry: Entry {
+                    name,
+                    path,
+                    file_type: FileType::File,
+                    ..Entry::default()
+                },
+                ..ListNode::default()
+            });
+            self.children.len() - 1
+        });
+        &mut self.children[i]
+    }
+
+    fn finish(mut self) -> Entry {
+        self.entry.children = self.children.into_iter().map(ListNode::finish).collect();
+        self.entry
+    }
+}
+
+/// The lines of a list, each with the target of the link that it is, if any.
+fn list_lines(list: &[u8], links: bool) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+    const ARROW: &[u8] = b" -> ";
+    list.split(|&b| b == b'\n').map(move |line| {
+        let end = line.iter().rposition(|&b| b != b'\r');
+        let line = &line[..end.map_or(0, |end| end + 1)];
+        let arrow = line.windows(ARROW.len()).position(|part| part == ARROW);
+        match arrow.filter(|_| links) {
+            Some(at) => (&line[..at], Some(&line[at + ARROW.len()..])),
+            None => (line, None),
+        }
+    })
+}
+
+fn set_link(entry: &mut Entry, target: &[u8]) {
+    entry.file_type = FileType::Link;
+    entry.link = Some(Link {
+        target: sys::os_string(target.to_vec()),
+        meta: Some(Meta::default()),
+    });
+}
+
 /// Turns newline-separated paths into a tree of entries.
-fn parse_paths(list: &[u8]) -> Vec<Entry> {
-    #[derive(Default)]
-    struct Node {
-        entry: Entry,
-        children: Vec<Node>,
-        index: HashMap<OsString, usize>,
-    }
-
-    fn finish(mut node: Node) -> Entry {
-        node.entry.children = node.children.into_iter().map(finish).collect();
-        node.entry
-    }
-
-    let mut root = Node::default();
-    for line in list.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+fn parse_paths(list: &[u8], links: bool) -> Vec<Entry> {
+    let mut root = ListNode::default();
+    for (line, target) in list_lines(list, links) {
         let mut node = &mut root;
         let mut end = 0;
-        for part in line.split_inclusive(|&b| b == b'/') {
+        for part in line.split_inclusive(|&b| sys::is_separator(b)) {
             end += part.len();
-            let is_dir = part.ends_with(b"/");
-            let name = OsStr::from_bytes(part.strip_suffix(b"/").unwrap_or(part));
-            if name.is_empty() {
+            let (name, is_dir) = match part {
+                [name @ .., last] if sys::is_separator(*last) => (name, true),
+                name => (name, false),
+            };
+            if name.is_empty() || name == b"." {
                 continue;
             }
-            let i = *node.index.entry(name.to_owned()).or_insert_with(|| {
-                node.children.push(Node {
-                    entry: Entry {
-                        name: name.to_owned(),
-                        path: OsStr::from_bytes(&line[..end]).into(),
-                        file_type: FileType::File,
-                        ..Entry::default()
-                    },
-                    ..Node::default()
-                });
-                node.children.len() - 1
-            });
-            node = &mut node.children[i];
+            let path = sys::os_string(line[..end].to_vec()).into();
+            node = node.child(sys::os_string(name.to_vec()), path);
             if is_dir {
                 node.entry.file_type = FileType::Dir;
             }
         }
+        if let Some(target) = target {
+            set_link(&mut node.entry, target);
+        }
     }
-    finish(root).children
+    root.finish().children
+}
+
+/// Turns names that are indented by tabs into a tree of entries.
+fn parse_tabs(list: &[u8], links: bool) -> Vec<Entry> {
+    let mut root = ListNode::default();
+    // The names of the directories that lead to the previous line.
+    let mut parents: Vec<OsString> = Vec::new();
+    for (number, (line, target)) in list_lines(list, links).enumerate() {
+        let depth = line.iter().take_while(|&&b| b == b'\t').count();
+        let name = sys::os_string(line[depth..].to_vec());
+        if line.is_empty() {
+            continue;
+        }
+        if depth > parents.len() {
+            eprintln!(
+                "tree-preview: Orphaned file [{}] on line {}, check tab depth in file.",
+                name.display(),
+                number + 1
+            );
+            continue;
+        }
+        parents.truncate(depth);
+        let mut node = &mut root;
+        let mut path = PathBuf::new();
+        for parent in &parents {
+            path.push(parent);
+            node = node.child(parent.clone(), path.clone());
+        }
+        if depth > 0 {
+            node.entry.file_type = FileType::Dir;
+        }
+        node = node.child(name.clone(), path.join(&name));
+        if let Some(target) = target {
+            set_link(&mut node.entry, target);
+        }
+        parents.push(name);
+    }
+    root.finish().children
 }
 
 fn sort(entries: &mut Vec<Entry>, opts: &Options) {
     if opts.sort == SortBy::None {
         return;
     }
-    let mut keyed: Vec<(CString, Entry)> = std::mem::take(entries)
+    let mut keyed: Vec<(SortKey, Entry)> = std::mem::take(entries)
         .into_iter()
-        // File names cannot contain NUL, but lines read by --fromfile can.
-        .map(|e| (CString::new(e.name.as_bytes()).unwrap_or_default(), e))
+        .map(|e| (SortKey::new(&e.name), e))
         .collect();
-    keyed.sort_by(|(a_name, a), (b_name, b)| {
+    keyed.sort_by(|(a_key, a), (b_key, b)| {
         let grouping = if opts.dirs_first {
             b.is_dir().cmp(&a.is_dir())
-        } else if opts.files_first {
+        } else if opts.files_first || opts.dos {
             a.is_dir().cmp(&b.is_dir())
         } else {
             Ordering::Equal
         };
         let order = match opts.sort {
             SortBy::Name | SortBy::None => Ordering::Equal,
-            SortBy::Version => compare_versions(a_name.to_bytes(), b_name.to_bytes()),
+            SortBy::Version => {
+                compare_versions(a.name.as_encoded_bytes(), b.name.as_encoded_bytes())
+            }
             SortBy::Size => b.meta.size.cmp(&a.meta.size),
             SortBy::Mtime => a.meta.mtime.cmp(&b.meta.mtime),
             SortBy::Ctime => a.meta.ctime.cmp(&b.meta.ctime),
         }
-        .then_with(|| sys::collate(a_name, b_name));
+        .then_with(|| a_key.collate(b_key));
         grouping.then(if opts.reverse { order.reverse() } else { order })
     });
     entries.extend(keyed.into_iter().map(|(_, e)| e));
@@ -396,11 +601,25 @@ mod tests {
 
     #[test]
     fn paths_become_a_tree() {
-        let entries = parse_paths(b"src/main.rs\nsrc/lib.rs\r\n\nempty/\n/abs/x\nsrc/lib.rs\n");
+        let entries = parse_paths(
+            b"src/main.rs\n./src/lib.rs\r\n\nempty/\n/abs/x\nsrc/lib.rs\nl -> t\n",
+            true,
+        );
         let names = |e: &[Entry]| e.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&entries), ["src", "empty", "abs"]);
+        assert_eq!(names(&entries), ["src", "empty", "abs", "l"]);
         assert_eq!(names(&entries[0].children), ["main.rs", "lib.rs"]);
         assert_eq!(entries[1].file_type, FileType::Dir);
         assert_eq!(entries[2].children[0].path, Path::new("/abs/x"));
+        assert_eq!(entries[3].link.as_ref().unwrap().target, "t");
+    }
+
+    #[test]
+    fn tabs_become_a_tree() {
+        let entries = parse_tabs(b"src\n\tsub\n\t\tx.rs\n\ty.rs\n\t\t\torphan\nz\n", false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].file_type, FileType::Dir);
+        assert_eq!(entries[0].children[1].name, "y.rs");
+        let x = &entries[0].children[0].children[0];
+        assert_eq!(x.path, Path::new("src").join("sub").join("x.rs"));
     }
 }

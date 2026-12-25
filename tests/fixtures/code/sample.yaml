@@ -1,0 +1,14 @@
+# Builds things.
+name: CI
+on:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout
+      - run: make
+"quoted key": 1
+---
+kind: Second

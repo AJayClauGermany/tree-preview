@@ -1,11 +1,12 @@
-//! The wildcard patterns of `-P` and `-I`.
+//! The wildcard patterns of `-P`, `-I` and `.info` files.
 //!
-//! `|` separates alternatives, `*` and `?` are the usual wildcards, `[...]` is
-//! a character class (negated by `[^...]`), and a trailing `/` restricts an
-//! alternative to directories.
+//! `|` separates alternatives, `*` and `?` are the usual wildcards, `**` also
+//! matches slashes, `[...]` is a character class (negated by `[^...]`), and a
+//! trailing `/` restricts an alternative to directories.
 
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+
+use crate::sys;
 
 #[derive(Debug)]
 pub struct Pattern {
@@ -17,6 +18,13 @@ pub struct Pattern {
 struct Alternative {
     glob: Vec<char>,
     dirs_only: bool,
+}
+
+impl Alternative {
+    /// Whether it is about paths rather than just names.
+    fn has_slash(&self) -> bool {
+        self.glob.contains(&'/')
+    }
 }
 
 impl Pattern {
@@ -41,13 +49,38 @@ impl Pattern {
         }
     }
 
-    pub fn matches(&self, name: &OsStr, is_dir: bool) -> bool {
-        let name: Vec<char> = String::from_utf8_lossy(name.as_bytes()).chars().collect();
+    /// Whether this matches the last part of a path, or for patterns with a
+    /// slash any number of its last parts.
+    pub fn matches(&self, path: &OsStr, is_dir: bool) -> bool {
+        let mut path: Vec<char> = path.to_string_lossy().chars().collect();
+        if cfg!(windows) {
+            for c in &mut path {
+                if u8::try_from(*c).is_ok_and(sys::is_separator) {
+                    *c = '/';
+                }
+            }
+        }
+        while path.len() > 1 && path.last() == Some(&'/') {
+            path.pop();
+        }
+        let parts = || (0..path.len()).filter(|&at| at == 0 || path[at - 1] == '/');
+        let name = &path[parts().next_back().unwrap_or_default()..];
         self.alternatives.iter().any(|alt| {
+            let matches = |text: &[char]| glob(&alt.glob, text, self.ignore_case);
             // An empty alternative matches everything, as in tree.
-            (alt.glob.is_empty() || glob(&alt.glob, &name, self.ignore_case))
-                && (is_dir || !alt.dirs_only)
+            (is_dir || !alt.dirs_only)
+                && (alt.glob.is_empty()
+                    || matches(name)
+                    || alt.has_slash() && parts().any(|at| matches(&path[at..])))
         })
+    }
+
+    /// Whether this matches all of a path.
+    pub fn matches_whole(&self, path: &str, is_dir: bool) -> bool {
+        let path: Vec<char> = path.chars().collect();
+        self.alternatives
+            .iter()
+            .any(|alt| (is_dir || !alt.dirs_only) && glob(&alt.glob, &path, self.ignore_case))
     }
 }
 
@@ -55,34 +88,48 @@ fn same(a: char, b: char, ignore_case: bool) -> bool {
     a == b || ignore_case && a.to_lowercase().eq(b.to_lowercase())
 }
 
-/// Iterative matching that only ever backtracks to the last `*`, so that
-/// patterns such as `*a*a*a*b` stay cheap.
-fn glob(pattern: &[char], name: &[char], ignore_case: bool) -> bool {
-    let (mut p, mut n) = (0, 0);
-    let mut star = None;
-    while n < name.len() {
-        if pattern.get(p) == Some(&'*') {
-            star = Some((p + 1, n));
-            p += 1;
-        } else if let Some(next) = match_one(pattern, p, name[n], ignore_case) {
-            p = next;
-            n += 1;
-        } else if let Some((star_p, star_n)) = star {
-            p = star_p;
-            n = star_n + 1;
-            star = Some((star_p, n));
-        } else {
-            return false;
+/// Matching that keeps track of all the positions in the pattern that the text
+/// so far can lead to, so that patterns such as `*a*a*a*b` stay cheap.
+fn glob(pattern: &[char], text: &[char], ignore_case: bool) -> bool {
+    let mut positions = vec![false; pattern.len() + 1];
+    positions[0] = true;
+    skip_stars(pattern, &mut positions, true);
+    for (i, &c) in text.iter().enumerate() {
+        let mut next = vec![false; pattern.len() + 1];
+        for p in (0..pattern.len()).filter(|&p| positions[p]) {
+            if pattern[p] == '*' {
+                let crosses = pattern.get(p + 1) == Some(&'*') || p > 0 && pattern[p - 1] == '*';
+                next[p] |= c != '/' || crosses;
+            } else if let Some(after) = match_one(pattern, p, c, ignore_case) {
+                next[after] = true;
+            }
+        }
+        positions = next;
+        let at_start = text[i] == '/';
+        skip_stars(pattern, &mut positions, at_start);
+    }
+    positions[pattern.len()]
+}
+
+/// Stars may match nothing. At the start of a part of the path, so may `**/`.
+fn skip_stars(pattern: &[char], positions: &mut [bool], at_start: bool) {
+    for p in 0..pattern.len() {
+        if !positions[p] || pattern[p] != '*' {
+            continue;
+        }
+        positions[p + 1] = true;
+        let is_part = p == 0 || pattern[p - 1] == '/';
+        if at_start && is_part && pattern[p..].starts_with(&['*', '*', '/']) {
+            positions[p + 3] = true;
         }
     }
-    pattern[p..].iter().all(|&c| c == '*')
 }
 
 /// Matches one character against the pattern element at `p`, returning the
 /// index just past that element.
 fn match_one(pattern: &[char], p: usize, c: char, ignore_case: bool) -> Option<usize> {
     match *pattern.get(p)? {
-        '?' => Some(p + 1),
+        '?' => (c != '/').then_some(p + 1),
         '\\' if p + 1 < pattern.len() => same(pattern[p + 1], c, ignore_case).then_some(p + 2),
         '[' => match match_class(&pattern[p + 1..], c, ignore_case) {
             Some((matched, len)) => matched.then_some(p + 1 + len),
@@ -156,6 +203,21 @@ mod tests {
         let dir = Pattern::new(OsStr::new("target/"), false);
         assert!(dir.matches(OsStr::new("target"), true));
         assert!(!dir.matches(OsStr::new("target"), false));
+    }
+
+    #[test]
+    fn paths() {
+        assert!(m("src/*.rs", "a/src/x.rs"));
+        assert!(!m("src/*.rs", "a/src/b/x.rs"));
+        assert!(!m("rc/*.rs", "src/x.rs"));
+        assert!(m("src/**/x.rs", "src/x.rs"));
+        assert!(m("src/**/x.rs", "a/src/b/c/x.rs"));
+        assert!(!m("src/**/x.rs", "src/b/yx.rs"));
+        assert!(m("src/**", "src/b/c"));
+        assert!(m("**/x", "x"));
+        assert!(m("*.rs", "a/x.rs"));
+        assert!(!m("a*", "a/x.rs"));
+        assert!(m("a", "b/a/"));
     }
 
     #[test]

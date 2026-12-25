@@ -1,0 +1,20 @@
+@import url("base.css");
+
+:root {
+  --accent: #f00;
+}
+
+.card > h2,
+.card .title {
+  color: red;
+}
+
+@media (max-width: 600px) {
+  .card {
+    display: none;
+  }
+}
+
+@keyframes fade {
+  from { opacity: 0; }
+}

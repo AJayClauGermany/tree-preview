@@ -1,11 +1,9 @@
 //! The in-memory tree that the walker builds and the renderers print.
 
 use std::ffi::OsString;
-use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-use crate::outline::Symbol;
+use crate::outline::{Summary, Symbol};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileType {
@@ -30,21 +28,8 @@ pub struct Meta {
     pub device: u64,
     pub mtime: i64,
     pub ctime: i64,
-}
-
-impl From<&Metadata> for Meta {
-    fn from(m: &Metadata) -> Self {
-        Meta {
-            mode: m.mode(),
-            uid: m.uid(),
-            gid: m.gid(),
-            size: m.size(),
-            inode: m.ino(),
-            device: m.dev(),
-            mtime: m.mtime(),
-            ctime: m.ctime(),
-        }
-    }
+    /// Whether it is marked as hidden, other than by its name.
+    pub is_hidden: bool,
 }
 
 impl Meta {
@@ -81,7 +66,17 @@ pub struct Entry {
     pub children: Vec<Entry>,
     /// Why the children could not be listed.
     pub error: Option<String>,
+    /// Notes from `.info` files, line by line.
+    pub info: Vec<String>,
+    /// How many directories `--condense` has merged into this one.
+    pub condensed: usize,
+
     pub symbols: Vec<Symbol>,
+    /// Whether this is a file that was looked into, even if nothing was found.
+    pub is_outlined: bool,
+    /// The first sentence of the documentation of the file, with `--doc`.
+    pub doc: Option<String>,
+    pub summary: Option<Summary>,
 }
 
 impl Entry {
@@ -128,7 +123,7 @@ impl Totals {
         self.symbols += entry.symbols.iter().map(Symbol::count).sum::<usize>();
         for child in &entry.children {
             if child.is_dir() {
-                self.dirs += 1;
+                self.dirs += 1 + child.condensed;
             } else {
                 self.files += 1;
             }

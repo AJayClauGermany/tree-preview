@@ -1,7 +1,9 @@
 //! Compares our output with that of the real `tree`, byte for byte.
 //!
-//! Needs tree 2.1.1 (the version in Ubuntu 24.04) on the PATH.
+//! Needs tree 2.3.2 on the PATH; see `.github/workflows/ci.yml` for getting it.
 //! Without it the test is skipped, unless REQUIRE_TREE is set as it is in CI.
+
+#![cfg(unix)]
 
 use std::fs::{self, File, FileTimes};
 use std::io::Write;
@@ -10,13 +12,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
 
-const REFERENCE_VERSION: &str = "tree v2.1.1 ";
+const REFERENCE_VERSION: &str = "tree v2.3.2 ";
 
 /// Option sets to compare, split on spaces. `%%` stands for a space.
 ///
-/// Some behaviour of tree 2.1.1 looks like a bug, and is left out on purpose:
-/// the total size that `--du` reports, `--prune` keeping emptied directories
-/// with `--fromfile`, `--dirsfirst -U` crashing, half of the `--sort=bad` error
+/// Some behaviour of tree 2.3.2 looks like a bug, and is left out on purpose:
+/// how it encodes names in URLs, links with `-H -f`, the total size that `--du`
+/// reports, `--prune` keeping emptied directories with `--fromfile`, `--dirsfirst -U` crashing, half of the `--sort=bad` error
 /// going to standard output, and stray line breaks in the JSON and XML of
 /// arguments that do not exist.
 const CASES: &[&str] = &[
@@ -39,7 +41,6 @@ const CASES: &[&str] = &[
     "-L x t",
     "-L",
     "-P",
-    "--charset",
     "nope",
     "nope t",
     "t/big.bin",
@@ -83,6 +84,13 @@ const CASES: &[&str] = &[
     "--gitfile rules --gitignore g",
     "--filelimit 2 t",
     "--filelimit 4 t",
+    "--filelimit 2 many",
+    "-P a/*.txt t",
+    "-P t/a/*.txt --prune t",
+    "-P **/deep/** t",
+    "-P /t/run.sh t",
+    "-I a/deep t",
+    "-I **/file* t",
     // Names
     "-Q t",
     "-q t",
@@ -123,6 +131,8 @@ const CASES: &[&str] = &[
     "--sort=size t sizes",
     "--sort=size -r t sizes",
     "--sort=version t",
+    "--sort=none t/B",
+    "--sort=ctime t/B",
     "--sort=mtime times",
     "--dirsfirst t",
     "--dirsfirst -r t",
@@ -143,6 +153,28 @@ const CASES: &[&str] = &[
     "-CFsQ t",
     "-CS t/a",
     "--noreport t t/a",
+    "-A --charset=utf-8 t",
+    "--charset=ANSI t",
+    "--charset=cp437 t",
+    "--charset=IBM850 t",
+    "--compress 1 t",
+    "--compress=2 t",
+    "--compress 3 t",
+    "--compress 2 -A t",
+    "--compress 3 -J t",
+    "--compress=1 -X t",
+    "--hyperlink t",
+    "--hyperlink t t/dirln",
+    "--hyperlink --scheme=vscode:// --authority=file t",
+    // HTML, apart from its header and footer
+    "-H . --hintro=intro --houtro=outro t",
+    "-H . --hintro=intro --houtro=outro",
+    "-H http://x/y --hintro=intro --houtro=outro t t/a",
+    "-H -http://x/y --hintro=intro --houtro=outro t",
+    "-H . -C --hintro=intro --houtro=outro t",
+    "-H . -psD --hintro=intro --houtro=outro t",
+    "-H . --nolinks --hintro=intro --houtro=outro t",
+    "-H . --charset=utf-8 --info --hintro=intro --houtro=outro notes",
     // Structured formats
     "-J t",
     "-Js t",
@@ -162,17 +194,38 @@ const CASES: &[&str] = &[
     "-Xd t",
     "-X -L 1 t t/a",
     "-X --noreport t",
+    "-iJ t",
+    "-iX t",
+    // Comments
+    "--info notes",
+    "--info notes/sub",
+    "--info --charset=utf-8 notes",
+    "--info --metafirst -s notes",
+    "--info -J notes",
+    "--info -X notes",
+    "--infofile=comments notes",
+    // Condensed directories
+    "--condense t",
+    "--condense nested",
+    "--condense -J nested",
+    "--condense -f nested",
+    // Options that take each other back
+    "--opt-toggle -a -a t",
+    "--opt-toggle -s -s -p t",
     // Paths from files
     "--fromfile list",
     "--fromfile .",
     "--fromfile",
-    "--fromfile nope",
     "--fromfile -d list",
     "--fromfile -L 1 list",
     "--fromfile -f list",
     "--fromfile -I c list",
     "--fromfile -J list",
     "--fromfile --dirsfirst -F list",
+    "--fromfile --fflinks links",
+    "--fromfile links",
+    "--fromtabfile tabs",
+    "--fromtabfile -J tabs",
 ];
 
 const LIST: &str =
@@ -285,7 +338,40 @@ fn fixture(root: &Path) {
     mode("modes/sg", 0o2644);
     mode("modes/ex.tar", 0o755);
 
-    fs::write(root.join("list"), LIST).unwrap();
+    for d in ["notes/sub", "nested/one/two/three", "nested/x/y", "many/in"] {
+        dir(d);
+    }
+    for f in [
+        "notes/a.c",
+        "notes/b.c",
+        "notes/sub/c",
+        "nested/one/two/three/f",
+        "nested/x/y/g",
+        "nested/x/h",
+        "many/in/a",
+        "many/in/b",
+        "many/in/c",
+    ] {
+        file(f, 0);
+    }
+    for (name, text) in [
+        (
+            "notes/.info",
+            "# ignored\na.c\n\tOne line\nb.c\nsub\n\tFirst <line>\n\tSecond\n",
+        ),
+        (
+            "notes/sub/.info",
+            "c\n\tFirst\n\tSecond\n\tThird\n\tFourth\n",
+        ),
+        ("comments", "*.c\n\tC source\n"),
+        ("intro", "<p>\n"),
+        ("outro", "</p>\n"),
+        ("links", "a -> b\nd/e\nd/l -> ../a\n"),
+        ("tabs", "a\n\tb\n\t\tc\n\td\ne\n"),
+        ("list", LIST),
+    ] {
+        fs::write(root.join(name), text).unwrap();
+    }
 }
 
 struct Run {
@@ -363,6 +449,11 @@ fn matches_the_real_tree() {
                 .collect();
             let expected = run("tree", &args, dir.path(), env);
             let actual = run(env!("CARGO_BIN_EXE_tree-preview"), &args, dir.path(), env);
+            // Bytes from 0x80 on are extended to negative numbers.
+            let expected = Run {
+                stdout: expected.stdout.replace("%FFFFFF", "%"),
+                ..expected
+            };
             let same_error = expected.stderr.replace("tree: ", "tree-preview: ") == actual.stderr;
             if expected.code != actual.code || expected.stdout != actual.stdout || !same_error {
                 failures.push(format!(

@@ -1,7 +1,6 @@
 //! `-X`
 
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 
 use super::{Renderer, join, meta, trim_slashes, type_name};
 use crate::entry::{Entry, Totals};
@@ -19,33 +18,40 @@ impl Renderer<'_> {
             .or_else(|| self.utf8_names.then(|| "UTF-8".into()));
         write!(out, "<?xml version=\"1.0\"")?;
         if let Some(charset) = charset {
-            write!(out, " encoding=\"{}\"", escape(charset.as_bytes()))?;
+            write!(out, " encoding=\"{}\"", escape(charset.as_encoded_bytes()))?;
         }
-        writeln!(out, "?>")?;
-        writeln!(out, "<tree>")?;
+        let newline = self.newline();
+        write!(out, "?>{newline}<tree>{newline}")?;
         for root in roots {
             let path = if self.opts.full_path {
-                trim_slashes(root.name.as_bytes())
+                trim_slashes(root.name.as_encoded_bytes())
             } else {
-                root.name.as_bytes()
+                root.name.as_encoded_bytes()
             };
-            self.xml_entry(out, root, path, path, 1)?;
+            self.xml_entry(out, root, path, path, 0)?;
         }
         if !self.opts.no_report {
-            writeln!(out, "  <report>")?;
+            let mut counts = Vec::new();
             if self.opts.du {
-                writeln!(out, "    <size>{}</size>", totals.size)?;
+                counts.push(("size", totals.size));
             }
-            writeln!(out, "    <directories>{}</directories>", totals.dirs)?;
+            counts.push(("directories", totals.dirs as u64));
             if !self.opts.dirs_only {
-                writeln!(out, "    <files>{}</files>", totals.files)?;
+                counts.push(("files", totals.files as u64));
             }
-            if self.opts.outline.is_some() {
-                writeln!(out, "    <symbols>{}</symbols>", totals.symbols)?;
+            if self.counts_symbols() {
+                counts.push(("symbols", totals.symbols as u64));
             }
-            writeln!(out, "  </report>")?;
+            self.indent(out, 0)?;
+            write!(out, "<report>{newline}")?;
+            for (name, count) in counts {
+                self.indent(out, 1)?;
+                write!(out, "<{name}>{count}</{name}>{newline}")?;
+            }
+            self.indent(out, 0)?;
+            write!(out, "</report>{newline}")?;
         }
-        writeln!(out, "</tree>")
+        write!(out, "</tree>{newline}")
     }
 
     fn xml_entry(
@@ -57,33 +63,52 @@ impl Renderer<'_> {
         depth: usize,
     ) -> io::Result<()> {
         let tag = type_name(entry.file_type);
-        indent(out, depth)?;
+        let newline = self.newline();
+        self.indent(out, depth)?;
         write!(out, "<{tag} name=\"{}\"", escape(shown))?;
+        if !entry.info.is_empty() {
+            write!(
+                out,
+                " info=\"{}\"",
+                escape(entry.info.join("\n").as_bytes())
+            )?;
+        }
         if let Some(link) = &entry.link {
-            write!(out, " target=\"{}\"", escape(link.target.as_bytes()))?;
+            write!(
+                out,
+                " target=\"{}\"",
+                escape(link.target.as_encoded_bytes())
+            )?;
         }
         self.xml_meta(out, entry)?;
+        if let Some(doc) = &entry.doc {
+            write!(out, " doc=\"{}\"", escape(doc.as_bytes()))?;
+        }
+        if let Some(summary) = &entry.summary {
+            let names = escape(summary.names.join(", ").as_bytes());
+            write!(out, " lines=\"{}\" symbols=\"{names}\"", summary.lines)?;
+        }
         write!(out, ">")?;
         if let Some(error) = &entry.error {
             write!(out, "<error>{}</error>", escape(error.as_bytes()))?;
         }
         if !entry.children.is_empty() || !entry.symbols.is_empty() {
-            writeln!(out)?;
+            write!(out, "{newline}")?;
             for symbol in &entry.symbols {
-                xml_symbol(out, symbol, depth + 1)?;
+                self.xml_symbol(out, symbol, depth + 1)?;
             }
             for child in &entry.children {
-                let child_path = join(path, child.name.as_bytes());
+                let child_path = join(path, child.name.as_encoded_bytes());
                 let shown = if self.opts.full_path {
                     &child_path
                 } else {
-                    child.name.as_bytes()
+                    child.name.as_encoded_bytes()
                 };
                 self.xml_entry(out, child, shown, &child_path, depth + 1)?;
             }
-            indent(out, depth)?;
+            self.indent(out, depth)?;
         }
-        writeln!(out, "</{tag}>")
+        write!(out, "</{tag}>{newline}")
     }
 
     fn xml_meta(&mut self, out: &mut impl Write, entry: &Entry) -> io::Result<()> {
@@ -107,49 +132,56 @@ impl Renderer<'_> {
             )?;
         }
         if o.user {
-            let user = escape(self.names.user(m.uid).as_bytes());
+            let user = escape(self.names.user(m.uid).as_encoded_bytes());
             write!(out, " user=\"{user}\"")?;
         }
         if o.group {
-            let group = escape(self.names.group(m.gid).as_bytes());
+            let group = escape(self.names.group(m.gid).as_encoded_bytes());
             write!(out, " group=\"{group}\"")?;
         }
         if o.size {
             write!(out, " size=\"{}\"", m.size)?;
         }
         if o.date {
-            write!(out, " time=\"{}\"", escape(self.time(m).as_bytes()))?;
+            write!(out, " time=\"{}\"", escape(self.time(m).as_encoded_bytes()))?;
         }
         Ok(())
     }
-}
 
-fn xml_symbol(out: &mut impl Write, symbol: &Symbol, depth: usize) -> io::Result<()> {
-    indent(out, depth)?;
-    write!(
-        out,
-        "<symbol kind=\"{}\" name=\"{}\" signature=\"{}\" start=\"{}\" end=\"{}\">",
-        symbol.kind.name(),
-        escape(symbol.name.as_bytes()),
-        escape(symbol.signature.as_bytes()),
-        symbol.lines.0,
-        symbol.lines.1,
-    )?;
-    if !symbol.children.is_empty() {
-        writeln!(out)?;
-        for child in &symbol.children {
-            xml_symbol(out, child, depth + 1)?;
+    fn xml_symbol(&self, out: &mut impl Write, symbol: &Symbol, depth: usize) -> io::Result<()> {
+        let newline = self.newline();
+        self.indent(out, depth)?;
+        write!(
+            out,
+            "<symbol kind=\"{}\" name=\"{}\" signature=\"{}\" start=\"{}\" end=\"{}\"",
+            symbol.kind.name(),
+            escape(symbol.name.as_bytes()),
+            escape(symbol.signature.as_bytes()),
+            symbol.lines.0,
+            symbol.lines.1,
+        )?;
+        if symbol.context {
+            write!(out, " context=\"true\"")?;
         }
-        indent(out, depth)?;
+        if let Some(doc) = &symbol.doc {
+            write!(out, " doc=\"{}\"", escape(doc.as_bytes()))?;
+        }
+        write!(out, ">")?;
+        if let Some(body) = &symbol.body {
+            write!(out, "<body>{}</body>", escape(body.join("\n").as_bytes()))?;
+        }
+        if !symbol.children.is_empty() {
+            write!(out, "{newline}")?;
+            for child in &symbol.children {
+                self.xml_symbol(out, child, depth + 1)?;
+            }
+            self.indent(out, depth)?;
+        }
+        write!(out, "</symbol>{newline}")
     }
-    writeln!(out, "</symbol>")
 }
 
-fn indent(out: &mut impl Write, depth: usize) -> io::Result<()> {
-    write!(out, "{:width$}", "", width = depth * 2)
-}
-
-fn escape(bytes: &[u8]) -> String {
+pub(super) fn escape(bytes: &[u8]) -> String {
     let mut out = String::new();
     for c in String::from_utf8_lossy(bytes).chars() {
         match c {

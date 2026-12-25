@@ -30,8 +30,8 @@ to read only the part that matters.
 cargo install --git https://github.com/AJayClauGermany/tree-preview
 ```
 
-This needs Rust 1.90 or later and a C compiler, for the grammars. Linux and
-macOS are the intended platforms; so far only Linux is tested.
+This needs Rust 1.90 or later and a C compiler, for the grammars. It is tested on
+Linux, macOS and Windows.
 
 To use it in place of `tree`:
 
@@ -41,64 +41,119 @@ alias tree=tree-preview
 
 ## Looking inside files
 
+| To … | Run |
+| --- | --- |
+| get to know a project | `tree-preview --gitignore --summary` |
+| list what a file defines | `tree-preview --outline src/main.rs` |
+| read one definition | `tree-preview --symbol '^Server.run$' --body src` |
+| find where something is used | `tree-preview --refs run src` |
+| find calls of a certain shape | `tree-preview --ast '$X.run($$$)' src` |
+| find subclasses | `tree-preview --kind class --signature '\bBase\b' src` |
+| list the fields of a type | `tree-preview --kind field --symbol '^Server\.' src` |
+| find implementations | `tree-preview --kind impl --signature 'Read for' src` |
+
+Uses are shown inside of whatever contains them, so that the question "which
+functions call this?" takes one command:
+
+```console
+$ tree-preview --refs newTransferWriter -I '*_test.go'
+.
+├── request.go
+│   └── func (r *Request) write(w io.Writer, usingProxy bool, …) (err error)  [577-756]
+│       └── tw, err := newTransferWriter(r)  [719]
+├── response.go
+│   └── func (r *Response) Write(w io.Writer) error  [245-344]
+│       └── tw, err := newTransferWriter(r1)  [301]
+└── transfer.go
+    └── func newTransferWriter(r any) (t *transferWriter, err error)  [80-157]
+```
+
 Any of these options turns the outline on. Arguments can then be files as well as
 directories.
 
 | Option | Effect |
 | --- | --- |
 | `--outline` | List signatures and headings |
+| `--summary` | One line per file: length, names defined, first sentence of its documentation |
+| `--symbol REGEX` | Only definitions with a matching name, such as `run` or `Server.run`, and what is inside them |
+| `--refs NAME,NAME` | Every use of these names in code, but not in comments or strings |
+| `--signature REGEX` | Only definitions with a matching signature: base classes, parameters, types |
 | `--kind function,struct` | Only these kinds of symbols |
-| `--symbol REGEX` | Only symbols with a matching name, and what is inside them |
 | `--ast PATTERN` | Structural search with an [ast-grep pattern](https://ast-grep.github.io/guide/pattern-syntax.html) |
 | `--lang rust,ts` | Only files in these languages |
-| `--detail` | Also list fields, enum variants and imports |
+| `--body` | Print the source code of what was found |
+| `--doc` | Add the first sentence of the documentation |
+| `--detail` | Also list fields, enum variants, imports and nested keys |
 | `--depth N` | Limit how deep symbols nest |
-| `--no-lines` | Leave out the `[start-end]` line numbers |
+| `--flat` | Print `path:first-last: signature` lines instead of a tree |
+| `--no-lines` | Leave out the line numbers |
 
-`--kind`, `--symbol` and `--ast` work like a search: files without a match are left
-out, and matches are shown below the symbols that contain them. They combine with
-each other and with all of the regular `tree` options.
+`--symbol`, `--refs`, `--signature`, `--kind` and `--ast` work like a search: files
+without a match are left out, and the exit status is 1 if nothing was found. They
+combine with each other and with all of the regular `tree` options, including `-J`
+for JSON.
 
-```sh
-# What does this project consist of?
-tree-preview --gitignore --outline --depth 1
-
-# Everything about one type, wherever it is implemented
-tree-preview --gitignore --symbol '^Cache$'
-
-# Which functions call unwrap?
-tree-preview --ast '$X.unwrap()' src
-
-# The same as data
-tree-preview -J --kind function src
-
-# Only what git knows about
-git ls-files | tree-preview --fromfile --outline
-```
+`--refs` goes by name. It does not know types, so that different things of the same
+name are not told apart.
 
 `--gitignore` is off by default, as in `tree`. You will usually want it, so that
 build output and dependencies are not outlined.
 
-Supported languages: C, C++, Go, HTML, Java, JavaScript, Markdown, Python, Rust and
-TypeScript, including JSX and TSX. Other files are listed without an outline.
+Supported languages: Bash, C, C++, C#, CSS, Dart, Elixir, Go, Haskell, HCL
+(Terraform), HTML, Java, JavaScript, JSON, Kotlin, Lua, Markdown, Nix, PHP, Python,
+Ruby, Rust, Scala, Solidity, Swift, TypeScript, YAML and Zig, including JSX and TSX.
+Scripts without an extension are recognised by their `#!` line. Other files are
+listed without an outline.
+
+### For AI agents
+
+`tree-preview --help` starts with the recipes above. To have an agent use the tool,
+put something like this into the `AGENTS.md` or `CLAUDE.md` of a project:
+
+```markdown
+Use `tree-preview` to find your way around the code, before reading whole files:
+- `tree-preview --gitignore --summary DIR`: what is in each file
+- `tree-preview --outline FILE`: signatures with their line numbers
+- `tree-preview --symbol '^Type.method$' --body DIR`: source of a definition
+- `tree-preview --refs NAME DIR`: all uses, with the function each one is in
+- `--kind class --signature '\bBase\b'`: subclasses; `-I 'pattern|pattern'`: leave out files
+Exit status 1 with "no matches" means that the search worked and found nothing.
+```
 
 ## Compatibility with `tree`
 
 Without the options above, output and exit status are the same as those of
-`tree` 2.1.1. The tests compare the two byte for byte, over 145 combinations
-of options in several locales and colour settings.
+[`tree` 2.3.2](https://github.com/Old-Man-Programmer/tree). The tests compare the two
+byte for byte on Linux and macOS, over 190 combinations of options in several
+locales and colour settings.
 
-Not supported yet, and rejected with an error: HTML output (`-H`, `-T`, `--nolinks`,
-`--hintro`, `--houtro`), `-R`, `--info`, `--infofile`, `--fromtabfile` and
-`--fflinks`.
+Not supported, and rejected with an error: `-R`, `--acl` and `--selinux`.
 
-Different on purpose, where `tree` 2.1.1 appears to have a bug:
+Different on purpose:
 
+- HTML output has a header and footer of its own. Use `--hintro` and `--houtro` to
+  replace them.
+- URLs in HTML and `--hyperlink` output are also right for names that are not ASCII,
+  and with `-f`.
 - The total that `--du` reports is the size of the listed directories. `tree` counts
   some files more than once.
 - `--prune` with `--fromfile` removes every directory without files.
 - `--dirsfirst -U` does not crash.
 - JSON output is valid even when a directory cannot be opened.
+- `--fromfile` says so when the file cannot be opened.
+
+### Windows
+
+Everything works as on other systems, except for what Windows does not have:
+`-u`, `-g`, `-x`, `--inodes` and `--device` are rejected. Files with the hidden
+attribute need `-a`, like those with a leading dot.
+
+The options of the `tree` command that comes with Windows are understood too, and
+give the same tree, without the lines about the volume above it:
+
+```bat
+tree-preview /F /A C:\projects
+```
 
 ## Development
 
@@ -106,22 +161,25 @@ Different on purpose, where `tree` 2.1.1 appears to have a bug:
 cargo test
 ```
 
-The comparison is skipped unless `tree` 2.1.1 is installed, for example with
-`apt install tree` on Ubuntu 24.04. Set `REQUIRE_TREE=1` to make that
-an error instead.
+The comparison is skipped unless `tree` 2.3.2 is on the `PATH`; Homebrew has it, and
+[the CI workflow](.github/workflows/ci.yml) shows how to build it. Set
+`REQUIRE_TREE=1` to make that an error instead.
 
 | Path | Contents |
 | --- | --- |
 | `src/cli.rs` | Command line options |
 | `src/walk.rs` | Building the tree: listing, filtering, sorting |
-| `src/outline/` | Extracting symbols from files |
-| `src/render/` | Text, JSON and XML output |
+| `src/pattern.rs`, `src/info.rs` | `-P` and `-I` patterns, `.info` files |
+| `src/outline/` | Extracting symbols from files, and searching them |
+| `src/render/` | Text, JSON, XML and HTML output |
+| `src/sys/` | What differs between Unix and Windows |
 | `tests/compat.rs` | Comparison with the real `tree` |
+| `tests/windows.rs` | Comparison with the `tree` of Windows |
 | `tests/outline.rs` | Tests of the outline, using the samples in `tests/fixtures` |
 
-To add a language: enable its grammar in `Cargo.toml`, list it in `LANGS` and
-`LANG_NAMES` in `src/outline/mod.rs`, write a function that classifies its syntax
-nodes in `src/outline/code.rs`, and add a sample to `tests/fixtures/code`.
+To add a language: list it in `LANGS` in `src/outline/mod.rs`, write a function that
+classifies its syntax nodes in `src/outline/languages.rs`, add a sample to
+`tests/fixtures/code`, and run `UPDATE_EXPECT=1 cargo test --test outline`.
 
 ## License
 

@@ -1,5 +1,6 @@
 //! Output formats.
 
+mod html;
 mod json;
 mod meta;
 mod text;
@@ -7,9 +8,10 @@ mod xml;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cli::{Format, Options};
+use crate::cli::{Format, Lines, Options};
 use crate::color::Colors;
 use crate::entry::{Entry, FileType, Totals};
 use crate::sys;
@@ -22,6 +24,9 @@ pub struct Renderer<'o> {
     /// Whether names may contain non-ASCII characters, going by the locale.
     utf8_names: bool,
     now: i64,
+    /// The path of the root that is being printed, as typed and in full.
+    root_path: PathBuf,
+    link_root: PathBuf,
 }
 
 impl<'o> Renderer<'o> {
@@ -35,6 +40,8 @@ impl<'o> Renderer<'o> {
             now: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as i64),
+            root_path: PathBuf::new(),
+            link_root: PathBuf::new(),
         }
     }
 
@@ -44,6 +51,7 @@ impl<'o> Renderer<'o> {
             Format::Text => self.text(out, roots, &totals),
             Format::Json => self.json(out, roots, &totals),
             Format::Xml => self.xml(out, roots, &totals),
+            Format::Html => self.html(out, roots, &totals),
         }
     }
 }
@@ -53,6 +61,30 @@ impl Renderer<'_> {
     fn charset(&self) -> Option<OsString> {
         let charset = self.opts.charset.clone();
         charset.or_else(|| std::env::var_os("TREE_CHARSET"))
+    }
+}
+
+impl Renderer<'_> {
+    /// Indents a line of JSON or XML, with levels counted from 0.
+    fn indent(&self, out: &mut impl Write, level: usize) -> io::Result<()> {
+        if self.opts.lines == Lines::None {
+            return Ok(());
+        }
+        let width = 4 - self.opts.compress - usize::from(self.opts.tight);
+        write!(out, "{:width$}", "", width = (level + 1) * width)
+    }
+
+    fn counts_symbols(&self) -> bool {
+        self.opts.outline.as_ref().is_some_and(|o| !o.summary)
+    }
+
+    /// What JSON and XML end lines with, which is nothing when made compact.
+    fn newline(&self) -> &'static str {
+        if self.opts.lines == Lines::None {
+            ""
+        } else {
+            "\n"
+        }
     }
 }
 
@@ -73,8 +105,10 @@ fn type_name(file_type: FileType) -> &'static str {
 /// The path shown for a child with `-f`.
 fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = parent.to_vec();
-    if !path.ends_with(b"/") {
-        path.push(b'/');
+    if !path.last().is_some_and(|&b| sys::is_separator(b)) {
+        // Go on in the style that the user has started with.
+        let slash = parent.contains(&b'/');
+        path.push(if slash { b'/' } else { sys::SEPARATOR });
     }
     path.extend_from_slice(name);
     path
@@ -83,7 +117,8 @@ fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
 /// A root's name as shown with `-f`, without trailing slashes.
 fn trim_slashes(name: &[u8]) -> &[u8] {
     let mut name = name;
-    while let [rest @ .., b'/'] = name
+    while let [rest @ .., last] = name
+        && sys::is_separator(*last)
         && !rest.is_empty()
     {
         name = rest;

@@ -10,18 +10,35 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The version of tree that tests/compat.rs compares against.
+  TREE_VERSION: 2.3.2
+  TREE_SHA256: 22cf32e84e3eb508d97a9e991c2c3cc006b9dcf4afed201d96311c5c57d08fcf
 
 jobs:
   test:
-    # Comes with the version of tree that tests/compat.rs compares against.
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       # This is a SHA-256 repository, which versions before 6 cannot check out.
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y tree
+      - name: Install tree ${{ env.TREE_VERSION }}
+        if: runner.os != 'Windows'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 3 -o tree.tar.gz "https://github.com/Old-Man-Programmer/tree/archive/refs/tags/$TREE_VERSION.tar.gz"
+          echo "$TREE_SHA256  tree.tar.gz" | shasum -a 256 -c
+          tar xzf tree.tar.gz
+          make -C "tree-$TREE_VERSION" tree
+          echo "$RUNNER_TEMP/tree-$TREE_VERSION" >> "$GITHUB_PATH"
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
         env:
           REQUIRE_TREE: 1

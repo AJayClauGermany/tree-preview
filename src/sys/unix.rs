@@ -3,9 +3,17 @@
 
 use std::cmp::Ordering;
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fs::Metadata;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::ptr;
+
+use crate::entry::Meta;
+
+/// The options that need something this platform does not have.
+pub const UNAVAILABLE: &[&str] = &[];
 
 unsafe extern "C" {
     fn tzset();
@@ -32,14 +40,53 @@ pub fn codeset() -> String {
         .into_owned()
 }
 
-/// Compares according to the locale's collation rules.
-pub fn collate(a: &CStr, b: &CStr) -> Ordering {
-    unsafe { libc::strcoll(a.as_ptr(), b.as_ptr()) }.cmp(&0)
+/// A name prepared for comparison with others.
+pub struct SortKey(CString);
+
+impl SortKey {
+    pub fn new(name: &OsStr) -> Self {
+        // File names cannot contain NUL, but lines read by --fromfile can.
+        SortKey(CString::new(name.as_bytes()).unwrap_or_default())
+    }
+
+    /// Compares according to the locale's collation rules.
+    pub fn collate(&self, other: &Self) -> Ordering {
+        unsafe { libc::strcoll(self.0.as_ptr(), other.0.as_ptr()) }.cmp(&0)
+    }
 }
 
-pub fn stdout_is_terminal() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdout().is_terminal()
+/// The string that has these bytes, as given by `OsStr::as_encoded_bytes`.
+pub fn os_string(bytes: Vec<u8>) -> OsString {
+    OsString::from_vec(bytes)
+}
+
+pub fn meta(_path: &Path, m: &Metadata) -> Meta {
+    Meta {
+        mode: m.mode(),
+        uid: m.uid(),
+        gid: m.gid(),
+        size: m.size(),
+        inode: m.ino(),
+        device: m.dev(),
+        mtime: m.mtime(),
+        ctime: m.ctime(),
+        is_hidden: false,
+    }
+}
+
+/// Something that is the same for two paths only if they lead to the same file.
+pub fn identity(_path: &Path, meta: &Meta) -> (u64, u64) {
+    (meta.device, meta.inode)
+}
+
+pub fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the last byte is withheld, so that the name is always terminated.
+    let status = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    match CStr::from_bytes_until_nul(&buf) {
+        Ok(name) if status == 0 => name.to_string_lossy().into_owned(),
+        _ => "localhost".into(),
+    }
 }
 
 fn local_time(seconds: i64) -> Option<libc::tm> {

@@ -6,9 +6,9 @@
 //! arguments (`tree -LP 2 '*.rs'`).
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 
 use crate::outline::{Kind, OutlineOptions};
+use crate::sys;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortBy {
@@ -27,6 +27,7 @@ pub enum Format {
     Text,
     Json,
     Xml,
+    Html,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,6 +41,36 @@ pub enum Lines {
     Ansi,
     /// `-S`
     Cp437,
+}
+
+/// `-H`, and the options that go with it.
+#[derive(Debug, Default)]
+pub struct HtmlOptions {
+    /// What the links start with.
+    pub base: String,
+    /// Leave the name of the listed directory out of the links.
+    pub strip_root: bool,
+    pub title: Option<String>,
+    pub no_links: bool,
+    pub intro: Option<OsString>,
+    pub outro: Option<OsString>,
+}
+
+/// `--hyperlink`, and the options that go with it.
+#[derive(Debug, Default)]
+pub struct LinkOptions {
+    pub enabled: bool,
+    pub scheme: Option<String>,
+    pub authority: Option<String>,
+}
+
+/// Where `--fromfile` and its variants find the structure in their input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListFormat {
+    /// One path per line.
+    Paths,
+    /// One name per line, indented by tabs.
+    Tabs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,7 +100,13 @@ pub struct Options {
     pub match_dirs: bool,
     pub prune: bool,
     pub file_limit: Option<usize>,
-    pub from_file: bool,
+    pub from_file: Option<ListFormat>,
+    /// `--fflinks`
+    pub list_links: bool,
+    /// `--info`
+    pub info: bool,
+    pub info_files: Vec<OsString>,
+    pub condense: bool,
     pub output: Option<OsString>,
 
     // Per-entry metadata
@@ -99,6 +136,14 @@ pub struct Options {
     // Presentation
     pub format: Format,
     pub lines: Lines,
+    /// `--compress`, as the number of columns to save.
+    pub compress: usize,
+    /// Leave out the space between the lines and the names.
+    pub tight: bool,
+    pub html: HtmlOptions,
+    pub hyperlink: LinkOptions,
+    /// Follow the conventions of the `tree` of Windows.
+    pub dos: bool,
     pub charset: Option<OsString>,
     pub color: ColorWhen,
     pub meta_first: bool,
@@ -106,6 +151,14 @@ pub struct Options {
 
     /// Set when any of the options that look inside files was given.
     pub outline: Option<OutlineOptions>,
+}
+
+impl Options {
+    /// Whether tree would read everything before printing anything, which has
+    /// an influence on what `-P` applies to.
+    pub fn needs_full_tree(&self) -> bool {
+        self.du || self.prune || self.match_dirs || self.condense || self.from_file.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -130,18 +183,16 @@ fn error(message: impl Into<String>) -> UsageError {
 
 /// `tree` options that are recognised but deliberately rejected. Failing beats
 /// silently printing something other than what was asked for.
-const UNSUPPORTED: &[&str] = &[
-    "-H",
-    "-R",
-    "-T",
-    "--nolinks",
-    "--hintro",
-    "--houtro",
-    "--info",
-    "--infofile",
-    "--fromtabfile",
-    "--fflinks",
-];
+const UNSUPPORTED: &[&str] = &["-R", "--acl", "--selinux"];
+
+fn check_available(option: &str) -> Result<(), UsageError> {
+    if sys::UNAVAILABLE.contains(&option) {
+        return Err(error(format!(
+            "The `{option}' option is not available on this system."
+        )));
+    }
+    Ok(())
+}
 
 fn check_supported(option: &str) -> Result<(), UsageError> {
     if UNSUPPORTED.contains(&option) {
@@ -155,19 +206,26 @@ fn check_supported(option: &str) -> Result<(), UsageError> {
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageError> {
     let mut args = args.into_iter();
     let mut o = Options::default();
+    // `--opt-toggle` makes options undo themselves when repeated.
+    let mut toggle = false;
 
     while let Some(arg) = args.next() {
-        let bytes = arg.as_bytes();
+        let bytes = arg.as_encoded_bytes();
+        if cfg!(windows) && bytes.eq_ignore_ascii_case(b"/?") {
+            return Ok(Command::Help);
+        }
         if bytes == b"--" {
             o.roots.extend(args);
             break;
         } else if let Some(long) = bytes.strip_prefix(b"--") {
-            match parse_long(long, &mut args, &mut o)? {
+            match parse_long(long, &mut args, &mut o, &mut toggle)? {
                 Some(command) => return Ok(command),
                 None => continue,
             }
         } else if bytes.len() > 1 && bytes[0] == b'-' {
-            parse_cluster(&bytes[1..], &mut args, &mut o)?;
+            parse_cluster(&bytes[1..], &mut args, &mut o, toggle)?;
+        } else if cfg!(windows) && parse_dos(bytes, &mut o) {
+            continue;
         } else {
             o.roots.push(arg);
         }
@@ -177,6 +235,26 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
         o.roots.push(".".into());
     }
     Ok(Command::Run(Box::new(o)))
+}
+
+/// Parses the options that the `tree` of Windows has. Returns whether it was one.
+///
+/// Any of them switches to its conventions, where files are only listed when
+/// asked for.
+fn parse_dos(arg: &[u8], o: &mut Options) -> bool {
+    match arg {
+        b"/f" | b"/F" => {
+            o.dos = true;
+            o.dirs_only = false;
+        }
+        b"/a" | b"/A" => {
+            o.dirs_only |= !o.dos;
+            o.dos = true;
+            o.charset = Some("ascii".into());
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn parse_level(value: &OsStr) -> Result<usize, UsageError> {
@@ -192,7 +270,9 @@ fn parse_cluster(
     cluster: &[u8],
     args: &mut impl Iterator<Item = OsString>,
     o: &mut Options,
+    toggle: bool,
 ) -> Result<(), UsageError> {
+    let on = |flag: &mut bool| *flag = !(toggle && *flag);
     let mut i = 0;
     while i < cluster.len() {
         let c = cluster[i] as char;
@@ -201,12 +281,13 @@ fn parse_cluster(
             args.next()
                 .ok_or_else(|| error(format!("Missing argument to -{c} option.")))
         };
+        check_available(&format!("-{c}"))?;
         match c {
-            'a' => o.all = true,
-            'd' => o.dirs_only = true,
-            'l' => o.follow_links = true,
-            'f' => o.full_path = true,
-            'x' => o.one_filesystem = true,
+            'a' => on(&mut o.all),
+            'd' => on(&mut o.dirs_only),
+            'l' => on(&mut o.follow_links),
+            'f' => on(&mut o.full_path),
+            'x' => on(&mut o.one_filesystem),
             'L' => {
                 // Newer versions of tree also accept the level attached: `-L2`.
                 let digits = cluster[i..]
@@ -214,9 +295,9 @@ fn parse_cluster(
                     .take_while(|b| b.is_ascii_digit())
                     .count();
                 o.level = Some(if digits > 0 {
-                    let attached = OsStr::from_bytes(&cluster[i..i + digits]);
+                    let attached = String::from_utf8_lossy(&cluster[i..i + digits]);
                     i += digits;
-                    parse_level(attached)?
+                    parse_level(attached.as_ref().as_ref())?
                 } else {
                     parse_level(&value()?)?
                 });
@@ -224,19 +305,19 @@ fn parse_cluster(
             'P' => o.include.push(value()?),
             'I' => o.exclude.push(value()?),
             'o' => o.output = Some(value()?),
-            'q' => o.question_marks = true,
-            'N' => o.raw_names = true,
-            'Q' => o.quote = true,
-            'p' => o.perms = true,
-            'u' => o.user = true,
-            'g' => o.group = true,
-            's' => o.size = true,
+            'q' => on(&mut o.question_marks),
+            'N' => on(&mut o.raw_names),
+            'Q' => on(&mut o.quote),
+            'p' => on(&mut o.perms),
+            'u' => on(&mut o.user),
+            'g' => on(&mut o.group),
+            's' => on(&mut o.size),
             'h' => {
-                o.size = true;
-                o.human = true;
+                on(&mut o.human);
+                o.size = o.human;
             }
-            'D' => o.date = true,
-            'F' => o.classify = true,
+            'D' => on(&mut o.date),
+            'F' => on(&mut o.classify),
             'v' => o.sort = SortBy::Version,
             't' => o.sort = SortBy::Mtime,
             'c' => {
@@ -244,7 +325,8 @@ fn parse_cluster(
                 o.use_ctime = true;
             }
             'U' => o.sort = SortBy::None,
-            'r' => o.reverse = true,
+            'r' => on(&mut o.reverse),
+            'i' if toggle && o.lines == Lines::None => o.lines = Lines::Auto,
             'i' => o.lines = Lines::None,
             'A' => o.lines = Lines::Ansi,
             'S' => o.lines = Lines::Cp437,
@@ -254,6 +336,13 @@ fn parse_cluster(
             'C' => o.color = ColorWhen::Always,
             'X' => o.format = Format::Xml,
             'J' => o.format = Format::Json,
+            'H' => {
+                let base = value()?.to_string_lossy().into_owned();
+                o.format = Format::Html;
+                o.html.strip_root = base.starts_with('-');
+                o.html.base = base.strip_prefix('-').unwrap_or(&base).to_owned();
+            }
+            'T' => o.html.title = Some(value()?.to_string_lossy().into_owned()),
             _ => {
                 check_supported(&format!("-{c}"))?;
                 return Err(UsageError {
@@ -270,12 +359,10 @@ fn parse_long(
     arg: &[u8],
     args: &mut impl Iterator<Item = OsString>,
     o: &mut Options,
+    toggle: &mut bool,
 ) -> Result<Option<Command>, UsageError> {
     let (name, attached) = match arg.iter().position(|&b| b == b'=') {
-        Some(eq) => (
-            &arg[..eq],
-            Some(OsStr::from_bytes(&arg[eq + 1..]).to_owned()),
-        ),
+        Some(eq) => (&arg[..eq], Some(sys::os_string(arg[eq + 1..].to_vec()))),
         None => (arg, None),
     };
     let name = String::from_utf8_lossy(name).into_owned();
@@ -293,20 +380,24 @@ fn parse_long(
         show_usage: true,
     };
 
+    let toggling = *toggle;
+    let on = |flag: &mut bool| *flag = !(toggling && *flag);
+
+    check_available(&format!("--{name}"))?;
     match name.as_str() {
         "help" => return Ok(Some(Command::Help)),
         "version" => return Ok(Some(Command::Version)),
 
-        "gitignore" => o.gitignore = true,
+        "gitignore" => on(&mut o.gitignore),
         "gitfile" => {
             o.gitfiles.push(value()?);
             o.gitignore = true;
         }
-        "ignore-case" => o.ignore_case = true,
-        "matchdirs" => o.match_dirs = true,
-        "metafirst" => o.meta_first = true,
-        "prune" => o.prune = true,
-        "noreport" => o.no_report = true,
+        "ignore-case" => on(&mut o.ignore_case),
+        "matchdirs" => on(&mut o.match_dirs),
+        "metafirst" => on(&mut o.meta_first),
+        "prune" => on(&mut o.prune),
+        "noreport" => on(&mut o.no_report),
         "charset" => o.charset = Some(value()?),
         "filelimit" => {
             let limit = value()?;
@@ -317,24 +408,67 @@ fn parse_long(
                 ))
             })?);
         }
-        "fromfile" => o.from_file = true,
+        "fromfile" => o.from_file = Some(ListFormat::Paths),
+        "fromtabfile" => o.from_file = Some(ListFormat::Tabs),
+        "fflinks" => on(&mut o.list_links),
+        "info" => on(&mut o.info),
+        "infofile" => {
+            o.info = true;
+            o.info_files.push(value()?);
+        }
+        "condense" => on(&mut o.condense),
+        "compress" => {
+            let level = value()?;
+            let number: i32 = level
+                .to_str()
+                .and_then(|level| level.parse().ok())
+                .ok_or_else(|| {
+                    error(format!(
+                        "Invalid --compress `{}', must be a number.",
+                        level.display()
+                    ))
+                })?;
+            match number.unsigned_abs() {
+                0 => {}
+                n @ 1..=3 => o.compress = n as usize - 1,
+                _ => o.lines = Lines::None,
+            }
+            o.tight = number < 0;
+        }
+        "opt-toggle" => *toggle = !*toggle,
+        "nolinks" => on(&mut o.html.no_links),
+        "hintro" => o.html.intro = Some(value()?),
+        "houtro" => o.html.outro = Some(value()?),
+        "hyperlink" => on(&mut o.hyperlink.enabled),
+        "scheme" => {
+            let mut scheme = value()?.to_string_lossy().into_owned();
+            if !scheme.contains(':') {
+                scheme.push_str("://");
+            }
+            o.hyperlink.scheme = Some(scheme);
+        }
+        "authority" => {
+            let authority = value()?.to_string_lossy().into_owned();
+            let is_none = authority == ".";
+            o.hyperlink.authority = Some(if is_none { String::new() } else { authority });
+        }
         "si" => {
-            o.size = true;
-            o.human = true;
-            o.si = true;
+            on(&mut o.si);
+            o.size = o.si;
+            o.human = o.si;
         }
         "du" => {
-            o.size = true;
-            o.du = true;
+            on(&mut o.du);
+            o.size = o.du;
         }
         "timefmt" => {
             o.date = true;
             o.time_format = Some(value()?);
         }
-        "inodes" => o.inodes = true,
-        "device" => o.device = true,
-        "dirsfirst" => o.dirs_first = true,
-        "filesfirst" => o.files_first = true,
+        "inodes" => on(&mut o.inodes),
+        "device" => on(&mut o.device),
+        "dirsfirst" => on(&mut o.dirs_first),
+        "filesfirst" => on(&mut o.files_first),
         "sort" => {
             let sort = value()?;
             o.sort = match sort.to_str() {
@@ -343,9 +477,10 @@ fn parse_long(
                 Some("size") => SortBy::Size,
                 Some("mtime") => SortBy::Mtime,
                 Some("ctime") => SortBy::Ctime,
+                Some("none") => SortBy::None,
                 _ => {
                     return Err(error(format!(
-                        "Sort type '{}' not valid, should be one of: name,version,size,mtime,ctime",
+                        "Sort type '{}' not valid, should be one of: name,version,size,mtime,ctime,none",
                         sort.display()
                     )));
                 }
@@ -358,6 +493,10 @@ fn parse_long(
         }
         "detail" => o.outline.get_or_insert_default().detail = true,
         "no-lines" => o.outline.get_or_insert_default().hide_lines = true,
+        "doc" => o.outline.get_or_insert_default().doc = true,
+        "body" => o.outline.get_or_insert_default().body = true,
+        "summary" => o.outline.get_or_insert_default().summary = true,
+        "flat" => o.outline.get_or_insert_default().flat = true,
         "depth" => {
             let depth = value()?;
             o.outline.get_or_insert_default().depth =
@@ -389,7 +528,7 @@ fn parse_long(
                         .ok_or_else(|| {
                             error(format!(
                                 "Language '{lang}' not valid, should be one of: {}",
-                                crate::outline::LANG_NAMES.join(",")
+                                crate::outline::lang_names().join(",")
                             ))
                         })?
                         .iter()
@@ -400,6 +539,19 @@ fn parse_long(
         "symbol" => {
             let pattern = value()?.to_string_lossy().into_owned();
             o.outline.get_or_insert_default().symbol = Some(pattern);
+        }
+        "signature" => {
+            let pattern = value()?.to_string_lossy().into_owned();
+            o.outline.get_or_insert_default().signature = Some(pattern);
+        }
+        "refs" => {
+            let list = value()?.to_string_lossy().into_owned();
+            let names = list.split(',').map(str::trim).filter(|n| !n.is_empty());
+            let refs = &mut o.outline.get_or_insert_default().refs;
+            refs.extend(names.map(str::to_owned));
+            if refs.is_empty() {
+                return Err(error("Invalid --refs, must be a name."));
+            }
         }
         "ast" => {
             let pattern = value()?.to_string_lossy().into_owned();
@@ -418,36 +570,71 @@ fn parse_long(
 
 pub const USAGE: &str = "\
 usage: tree-preview [-acdfghilnpqrstuvxACDFJNQSUX] [-L level] [-P pattern]
-	[-I pattern] [-o filename] [--gitignore] [--gitfile[=]file]
-	[--ignore-case] [--matchdirs] [--metafirst] [--prune] [--noreport]
-	[--charset[=]X] [--filelimit[=]#] [--si] [--du] [--timefmt[=]format]
+	[-I pattern] [-o filename] [-H [-]baseHREF] [-T title] [--gitignore]
+	[--gitfile[=]file] [--ignore-case] [--matchdirs] [--metafirst] [--prune]
+	[--info] [--infofile[=]file] [--noreport] [--charset[=]X] [--filelimit[=]#]
+	[--condense] [--compress[=]#] [--si] [--du] [--timefmt[=]format]
 	[--inodes] [--device] [--sort[=]name] [--dirsfirst] [--filesfirst]
-	[--fromfile] [--outline] [--detail] [--depth[=]#] [--kind[=]list]
-	[--symbol[=]regex] [--ast[=]pattern] [--lang[=]list] [--no-lines]
+	[--fromfile] [--fromtabfile] [--fflinks] [--nolinks] [--hintro[=]file]
+	[--houtro[=]file] [--hyperlink] [--scheme[=]X] [--authority[=]host]
+	[--opt-toggle] [--outline] [--summary] [--symbol[=]regex] [--refs[=]names]
+	[--signature[=]regex] [--ast[=]pattern] [--kind[=]list] [--lang[=]list]
+	[--body] [--doc] [--detail] [--depth[=]#] [--flat] [--no-lines]
 	[--version] [--help] [--] [directory|file ...]
 ";
 
 pub const HELP: &str = "\
+  ------- Looking inside files -------
+  Get to know a project:       tree-preview --gitignore --summary
+  List what a file defines:    tree-preview --outline src/main.rs
+  Read a definition:           tree-preview --symbol '^Server.run$' --body src
+  Find where it is used:       tree-preview --refs run src
+  Find calls of a shape:       tree-preview --ast '$X.run($$$)' src
+  Find subclasses:             tree-preview --kind class --signature '\\bBase\\b' src
+  Find implementations:        tree-preview --kind impl --signature 'Read for' src
+  List the fields of a type:   tree-preview --kind field --symbol '^Server\\.' src
+  Leave out files:             add -I '*_test.go|tests|src/old.rs'
+  One line per result:         add --flat
   ------- Outline options (not in tree; any of them turns the outline on) -------
   --outline     Descend into files: list signatures and headings as branches.
                 Arguments may then be files as well as directories.
+  --summary     Describe each file in one line: its length, what it defines and
+                the first sentence of its documentation.
+  --symbol RE   Only definitions whose name matches the regular expression,
+                along with everything inside them. The name may be qualified by
+                the enclosing type, as in 'Type.method' or 'Type::method'.
+                Finds definitions, not uses. Respects --ignore-case.
+                Definitions made by macros are not seen.
+  --refs X,Y    Every use of these exact names in code, whether defined, imported,
+                called or mentioned, but not in comments and strings. Shows the
+                line, below the symbol that contains it. Goes by name only, so
+                different things that share a name are not told apart.
+  --signature RE
+                Only definitions whose signature matches, as printed. This
+                covers base classes, parameters and types.
   --kind X,Y    Only symbols of these kinds, with their parents for context:
                 function (includes methods), method, class, struct, union, enum,
                 interface, trait, impl, module, type, const, var, macro,
-                heading, and the --detail kinds field, variant, import.
-  --symbol RE   Only symbols whose name matches the regular expression, along
-                with everything inside them. Respects --ignore-case.
-  --ast PAT     Structural search with an ast-grep pattern, such as
-                '$X.unwrap()' or 'foo($$$ARGS)'. Each match is listed under
-                the symbol that contains it.
-  --lang X,Y    Only files in these languages: c, cpp, go, html, java,
-                javascript, markdown, python, rust, typescript.
-  --detail      Also list fields, enum variants and imports.
-  --depth #     Descend only # levels of symbols deep.
-  --no-lines    Do not print the [start-end] line numbers.
+                heading, block, key, rule, and the --detail kinds field,
+                variant, import.
+  --ast PAT     Structural search with an ast-grep pattern, which must be
+                complete code: $X stands for any one node, $$$ for any number.
+                'foo($$$)' finds calls of foo but not of x.foo; for that use
+                '$X.foo($$$)', or --refs to find both.
+  --lang X,Y    Only files in these languages: bash, c, cpp, csharp, css, dart,
+                elixir, go, haskell, hcl, html, java, javascript, json, kotlin,
+                lua, markdown, nix, php, python, ruby, rust, scala, solidity,
+                swift, typescript, yaml, zig.
+  --body        Print the source code of what was found, with line numbers.
+  --doc         Add the first sentence of the documentation.
+  --detail      Also list fields, enum variants, imports and nested keys.
+  --depth #     Descend only # levels of symbols deep. For directories, see -L.
+  --flat        Print `path:first-last: signature' lines instead of a tree, and
+                only what matches by itself, not also what is inside it.
+  --no-lines    Do not print the [first-last] line numbers.
 
-  With --kind, --symbol or --ast, files without a match and the directories
-  that end up empty are left out.
+  --symbol, --refs, --signature, --kind and --ast narrow each other down. Files
+  without a match are left out, and the exit status is 1 if there is none.
   ------- Listing options -------
   -a            All files are listed.
   -d            List directories only.
@@ -457,16 +644,23 @@ pub const HELP: &str = "\
   -L level      Descend only level directories deep.
   -P pattern    List only those files that match the pattern given.
   -I pattern    Do not list files that match the given pattern.
-  --gitignore   Filter by using .gitignore files.
+  --gitignore   Filter by using .gitignore files, including those of the
+                directories above, up to the root of the repository.
   --gitfile X   Explicitly read gitignore file (implies --gitignore).
   --ignore-case Ignore case when pattern matching.
   --matchdirs   Include directory names in -P pattern matching.
   --metafirst   Print meta-data at the beginning of each line.
   --prune       Prune empty directories from the output.
+  --info        Print information about files found in .info files.
+  --infofile X  Explicitly read info file (implies --info).
   --noreport    Turn off file/directory count at end of tree listing.
   --charset X   Use charset X for indentation line output.
   --filelimit # Do not descend dirs with more than # files in them.
+  --condense    Print directories that only contain another one on one line.
   --fromfile    Read paths from files (.=stdin) instead of the filesystem.
+  --fromtabfile Read trees from tab indented files (.=stdin).
+  --fflinks     Process link information when using --fromfile.
+  --opt-toggle  Let options that are given twice cancel out.
   -o filename   Output to file instead of stdout.
   ------- File options -------
   -q            Print non-printable characters as '?'.
@@ -492,19 +686,35 @@ pub const HELP: &str = "\
   -r            Reverse the order of the sort.
   --dirsfirst   List directories before files (-U disables).
   --filesfirst  List files before directories (-U disables).
-  --sort X      Select sort: name,version,size,mtime,ctime.
+  --sort X      Select sort: name,version,size,mtime,ctime,none.
   ------- Graphics and format options -------
-  -i            Don't print indentation lines.
+  -i            Don't print indentation lines. Makes -J and -X compact.
+  --compress #  Compress indentation lines: 1 (normal) to 3 (one column), or
+                -1 to -3 to also leave out the space after them.
   -A            Print ANSI lines graphic indentation lines.
   -S            Print with CP437 (console) graphics indentation lines.
   -n            Turn colorization off always (-C overrides).
   -C            Turn colorization on always.
   -X            Prints out an XML representation of the tree.
   -J            Prints out an JSON representation of the tree.
+  -H baseHREF   Prints out HTML format with baseHREF as top directory. With a
+                leading `-', links leave out the first directory name.
+  -T string     Replace the default HTML title and H1 header with string.
+  --nolinks     Turn off hyperlinks in HTML output.
+  --hintro X    Use file X as the HTML intro.
+  --houtro X    Use file X as the HTML outro.
+  --hyperlink   Turn file names into terminal hyperlinks (OSC 8).
+  --scheme X    Set the scheme of those hyperlinks, file:// by default.
+  --authority X Set their host name, or none if it is `.'.
   ------- Miscellaneous options -------
   --version     Print version and exit.
   --help        Print usage and this help message and exit.
   --            Options processing terminator.
+  /F, /A        On Windows: list directories as its own tree command does, with
+                /F including files and with /A using ASCII lines.
+
+  Exit status: 0 if all went well, 1 for a mistake in the options or a search
+  without matches, 2 if some file or directory could not be read.
 ";
 
 #[cfg(test)]
@@ -548,8 +758,40 @@ mod tests {
 
     #[test]
     fn unsupported_options_are_rejected() {
-        assert!(fails(&["-H", "."]).contains("not supported yet"));
-        assert!(fails(&["--info"]).contains("not supported yet"));
+        assert!(fails(&["-R", "."]).contains("not supported yet"));
+        assert!(fails(&["--acl"]).contains("not supported yet"));
+    }
+
+    #[test]
+    fn toggled_options_cancel_out() {
+        assert!(run(&["-a", "-a"]).all);
+        let o = run(&["--opt-toggle", "-as", "--info", "-a", "--info"]);
+        assert!(!o.all && o.size && !o.info);
+    }
+
+    #[test]
+    fn html_base() {
+        let base = |arg| {
+            let html = run(&["-H", arg]).html;
+            (html.base, html.strip_root)
+        };
+        assert_eq!(base("http://x/"), ("http://x/".into(), false));
+        assert_eq!(base("-."), (".".into(), true));
+    }
+
+    #[test]
+    fn windows_options() {
+        let parse = |args: &[&str]| {
+            let mut o = Options::default();
+            let all = args.iter().all(|arg| parse_dos(arg.as_bytes(), &mut o));
+            assert!(all, "{args:?}");
+            (o.dirs_only, o.charset.is_some())
+        };
+        assert_eq!(parse(&["/a"]), (true, true));
+        assert_eq!(parse(&["/F"]), (false, false));
+        assert_eq!(parse(&["/F", "/A"]), (false, true));
+        assert_eq!(parse(&["/A", "/f"]), (false, true));
+        assert!(!parse_dos(b"/tmp", &mut Options::default()));
     }
 
     #[test]
@@ -566,7 +808,7 @@ mod tests {
     fn help_mentions_every_kind_and_language() {
         for name in Kind::names()
             .into_iter()
-            .chain(crate::outline::LANG_NAMES.iter().copied())
+            .chain(crate::outline::lang_names())
         {
             assert!(HELP.contains(name), "{name} missing from --help");
         }

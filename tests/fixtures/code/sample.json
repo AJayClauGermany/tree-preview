@@ -1,0 +1,9 @@
+{
+  "name": "sample",
+  "scripts": {
+    "build": "make",
+    "test": "make test"
+  },
+  "files": ["a", "b"],
+  "nested": { "deep": { "er": 1 } }
+}

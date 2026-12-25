@@ -1,0 +1,2 @@
+# The tests rely on line numbers and exact output on every platform.
+* text=auto eol=lf
