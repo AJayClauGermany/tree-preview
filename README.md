@@ -27,7 +27,7 @@ to read only the part that matters.
 ## Install
 
 ```sh
-cargo install --git https://github.com/SurajSSingh/tree-preview
+cargo install --git https://github.com/AJayClauGermany/tree-preview
 ```
 
 This needs Rust 1.90 or later and a C compiler, for the grammars. Linux and
