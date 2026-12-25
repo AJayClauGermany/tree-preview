@@ -1,0 +1,39 @@
+[package]
+name = "tree-preview"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "A drop-in `tree` replacement that can also descend into files, showing signatures and headings"
+license = "Apache-2.0"
+repository = "https://github.com/SurajSSingh/tree-preview"
+readme = "README.md"
+keywords = ["tree", "ast", "outline", "cli", "tree-sitter"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+ast-grep-core = "0.51"
+# Each grammar is compiled C, so only the ones `outline` knows about are enabled.
+ast-grep-language = { version = "0.51", default-features = false, features = [
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-md",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+] }
+ignore = "0.4"
+libc = "0.2"
+rayon = "1"
+regex = "1"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

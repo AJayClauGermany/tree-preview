@@ -1,0 +1,92 @@
+//! Output formats.
+
+mod json;
+mod meta;
+mod text;
+mod xml;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::cli::{Format, Options};
+use crate::color::Colors;
+use crate::entry::{Entry, FileType, Totals};
+use crate::sys;
+use meta::Names;
+
+pub struct Renderer<'o> {
+    opts: &'o Options,
+    colors: Colors,
+    names: Names,
+    /// Whether names may contain non-ASCII characters, going by the locale.
+    utf8_names: bool,
+    now: i64,
+}
+
+impl<'o> Renderer<'o> {
+    pub fn new(opts: &'o Options, colors: Colors) -> Self {
+        let codeset = sys::codeset().to_ascii_lowercase();
+        Renderer {
+            opts,
+            colors,
+            names: Names::default(),
+            utf8_names: matches!(codeset.as_str(), "utf-8" | "utf8"),
+            now: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+        }
+    }
+
+    pub fn render(&mut self, out: &mut impl Write, roots: &[Entry]) -> io::Result<()> {
+        let totals = Totals::of(roots);
+        match self.opts.format {
+            Format::Text => self.text(out, roots, &totals),
+            Format::Json => self.json(out, roots, &totals),
+            Format::Xml => self.xml(out, roots, &totals),
+        }
+    }
+}
+
+impl Renderer<'_> {
+    /// The charset that was asked for, if not left to the locale.
+    fn charset(&self) -> Option<OsString> {
+        let charset = self.opts.charset.clone();
+        charset.or_else(|| std::env::var_os("TREE_CHARSET"))
+    }
+}
+
+/// How the JSON and XML formats name file types.
+fn type_name(file_type: FileType) -> &'static str {
+    match file_type {
+        FileType::Dir => "directory",
+        FileType::File => "file",
+        FileType::Link => "link",
+        FileType::Fifo => "fifo",
+        FileType::Socket => "socket",
+        FileType::Char => "char",
+        FileType::Block => "block",
+        FileType::Unknown => "unknown",
+    }
+}
+
+/// The path shown for a child with `-f`.
+fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = parent.to_vec();
+    if !path.ends_with(b"/") {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+/// A root's name as shown with `-f`, without trailing slashes.
+fn trim_slashes(name: &[u8]) -> &[u8] {
+    let mut name = name;
+    while let [rest @ .., b'/'] = name
+        && !rest.is_empty()
+    {
+        name = rest;
+    }
+    name
+}
