@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 
 use super::Renderer;
 use crate::entry::{Entry, FileType, Meta};
@@ -64,23 +63,26 @@ pub fn permissions(mode: u32) -> String {
 /// A size as at most four or so characters, such as `4.0K` or ` 10M`.
 pub fn human_size(size: u64, si: bool) -> String {
     let (base, units) = if si {
-        (1000.0, "kMGTPE")
+        (1000, "kMGTPE")
     } else {
-        (1024.0, "KMGTPE")
+        (1024, "KMGTPE")
     };
-    let mut value = size as f64;
-    let mut unit = None;
-    for u in units.chars() {
-        if value < base {
-            break;
-        }
-        value /= base;
-        unit = Some(u);
+    if size < base {
+        return format!("{size:4}");
     }
-    match unit {
-        None => format!("{size:4}"),
-        Some(u) if value < 10.0 => format!("{value:.1}{u}"),
-        Some(u) => format!("{value:3.0}{u}"),
+    let mut size = size;
+    let mut units = units.chars();
+    while size >= base * base {
+        size /= base;
+        units.next();
+    }
+    let value = size as f64 / base as f64;
+    let unit = units.next().unwrap_or('?');
+    // From 9.95 on, one digit after the point would round to 10.0.
+    if (size + 52) / base >= 10 {
+        format!("{value:3.0}{unit}")
+    } else {
+        format!("{value:.1}{unit}")
     }
 }
 
@@ -91,7 +93,7 @@ impl Renderer<'_> {
     }
 
     pub(super) fn time(&self, meta: &Meta) -> OsString {
-        const HALF_YEAR: i64 = 365 * 24 * 60 * 60 / 2;
+        const HALF_YEAR: i64 = 6 * 31 * 24 * 60 * 60;
         let time = if self.opts.use_ctime {
             meta.ctime
         } else {
@@ -124,7 +126,7 @@ impl Renderer<'_> {
             fields.push(permissions(meta.mode).into());
         }
         let pad = |name: &OsStr| {
-            let mut name: Vec<u8> = name.as_bytes().iter().copied().take(32).collect();
+            let mut name: Vec<u8> = name.as_encoded_bytes().iter().copied().take(32).collect();
             name.resize(name.len().max(8), b' ');
             name
         };
@@ -145,7 +147,7 @@ impl Renderer<'_> {
             );
         }
         if o.date {
-            fields.push(self.time(meta).as_bytes().to_vec());
+            fields.push(self.time(meta).as_encoded_bytes().to_vec());
         }
         if fields.is_empty() {
             return Vec::new();
@@ -176,7 +178,7 @@ mod tests {
             (0, "   0"),
             (1023, "1023"),
             (1024, "1.0K"),
-            (10239, "10.0K"),
+            (10239, " 10K"),
             (10240, " 10K"),
             (52000, " 51K"),
             (1048575, "1024K"),

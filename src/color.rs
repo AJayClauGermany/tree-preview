@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::os::unix::ffi::OsStrExt;
 
 use crate::cli::ColorWhen;
 use crate::entry::{Entry, FileType};
@@ -35,7 +34,8 @@ impl Colors {
     pub fn from_env(when: ColorWhen, is_terminal: bool) -> Self {
         let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
         let spec = var("TREE_COLORS").or_else(|| var("LS_COLORS"));
-        let has_terminal_type = env::var_os("TERM").is_some();
+        // Windows does without, as its consoles all understand the same codes.
+        let has_terminal_type = cfg!(windows) || env::var_os("TERM").is_some();
         let enabled = match when {
             _ if !has_terminal_type => false,
             ColorWhen::Always => true,
@@ -94,19 +94,23 @@ impl Colors {
             return match (&link.meta, self.kind("ln")) {
                 (None, link_color) => self.kind("or").or(link_color),
                 (Some(meta), Some("target")) => {
-                    self.file(meta.file_type(), meta.mode, entry.name.as_bytes())
+                    self.file(meta.file_type(), meta.mode, entry.name.as_encoded_bytes())
                 }
                 (Some(_), link_color) => link_color,
             };
         }
-        self.file(entry.file_type, entry.meta.mode, entry.name.as_bytes())
+        self.file(
+            entry.file_type,
+            entry.meta.mode,
+            entry.name.as_encoded_bytes(),
+        )
     }
 
     /// The colour of what a link points at.
     pub fn target(&self, entry: &Entry) -> Option<&str> {
         let link = entry.link.as_ref()?;
         match &link.meta {
-            Some(meta) => self.file(meta.file_type(), meta.mode, link.target.as_bytes()),
+            Some(meta) => self.file(meta.file_type(), meta.mode, link.target.as_encoded_bytes()),
             None => self.kind("mi").or_else(|| self.kind("fi")),
         }
     }

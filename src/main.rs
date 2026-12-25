@@ -4,6 +4,7 @@
 mod cli;
 mod color;
 mod entry;
+mod info;
 mod outline;
 mod pattern;
 mod render;
@@ -45,8 +46,7 @@ fn main() -> ExitCode {
         }
     };
     match run(&opts) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(PARTIAL_FAILURE),
+        Ok(status) => status,
         Err(message) => {
             eprintln!("tree-preview: {message}");
             ExitCode::FAILURE
@@ -54,8 +54,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Returns whether everything could be read.
-fn run(opts: &Options) -> Result<bool, String> {
+/// Returns the exit status.
+fn run(opts: &Options) -> Result<ExitCode, String> {
     let outliner = match &opts.outline {
         Some(outline) => Some(Outliner::new(outline, opts.ignore_case)?),
         None => None,
@@ -64,9 +64,14 @@ fn run(opts: &Options) -> Result<bool, String> {
     let mut walker = Walker::new(opts);
     let mut roots: Vec<Entry> = opts.roots.iter().map(|root| walker.walk(root)).collect();
     let mut ok = !roots.iter().any(has_errors);
+    let mut searched = None;
     if let Some(outliner) = outliner {
-        ok &= outliner.run(&mut roots);
+        let outcome = outliner.run(&mut roots);
+        ok &= outcome.ok;
+        searched = Some(outcome.searched);
     }
+    let is_search = opts.outline.as_ref().is_some_and(|o| o.is_search());
+    let found_nothing = is_search && roots.iter().all(|root| !has_symbols(root));
     if opts.du {
         for root in &mut roots {
             walk::sum_sizes(root, opts);
@@ -88,13 +93,33 @@ fn run(opts: &Options) -> Result<bool, String> {
         .render(&mut out, &roots)
         .and_then(|()| out.flush())
         .map_err(write_error)?;
-    Ok(ok)
+    if found_nothing {
+        // An empty result should not be mistaken for one that searched nothing.
+        eprintln!(
+            "tree-preview: no matches in {} searched files",
+            searched.unwrap_or_default()
+        );
+    }
+    Ok(match (ok, found_nothing) {
+        (false, _) => ExitCode::from(PARTIAL_FAILURE),
+        (true, true) => ExitCode::FAILURE,
+        (true, false) => ExitCode::SUCCESS,
+    })
 }
 
-/// Whether a directory could not be opened. Being asked to list a plain file
-/// does not count.
-fn has_errors(entry: &Entry) -> bool {
-    let unreadable = entry.error.as_deref() == Some("error opening dir");
-    unreadable && (entry.is_dir() || entry.file_type == FileType::Unknown)
-        || entry.children.iter().any(has_errors)
+fn has_symbols(entry: &Entry) -> bool {
+    !entry.symbols.is_empty() || entry.children.iter().any(has_symbols)
+}
+
+/// Whether something could not be listed. Being asked to list a plain file does
+/// not count, and neither does a `--filelimit` that applies to a whole argument.
+fn has_errors(root: &Entry) -> bool {
+    fn was_skipped(entry: &Entry) -> bool {
+        let error = entry.error.as_deref();
+        error.is_some_and(|error| error != "recursive, not followed")
+            || entry.children.iter().any(was_skipped)
+    }
+    let is_unreadable = root.error.as_deref() == Some("error opening dir");
+    is_unreadable && (root.is_dir() || root.file_type == FileType::Unknown)
+        || root.children.iter().any(was_skipped)
 }
