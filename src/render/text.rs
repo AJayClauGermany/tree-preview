@@ -6,6 +6,7 @@ use super::{Renderer, join, trim_slashes};
 use crate::cli::Lines;
 use crate::entry::{Entry, FileType, Totals};
 use crate::outline::{Kind, OutlineOptions, Symbol};
+use crate::sys;
 
 /// How many names `--summary` lists per file.
 const MAX_NAMES: usize = 8;
@@ -103,7 +104,7 @@ impl Renderer<'_> {
 
     /// The console of Windows only takes Unicode, and does its own conversion.
     fn can_print_bytes(&self) -> bool {
-        !cfg!(windows) || self.opts.output.is_some() || !crate::sys::stdout_is_terminal()
+        !cfg!(windows) || self.opts.output.is_some() || !sys::stdout_is_terminal()
     }
 
     /// `space` is what blank pieces consist of.
@@ -394,7 +395,7 @@ impl Renderer<'_> {
         let authority = match &links.authority {
             Some(authority) => authority.clone(),
             None if cfg!(windows) => String::new(),
-            None => crate::sys::host_name(),
+            None => sys::host_name(),
         };
         let mut path = self.link_root.as_os_str().as_encoded_bytes().to_vec();
         let relative = entry.path.strip_prefix(&self.root_path);
@@ -533,7 +534,10 @@ fn body(out: &mut impl Write, symbol: &Symbol, prefix: &[u8], hide_lines: bool) 
 fn flat(out: &mut impl Write, entry: &Entry, hide_lines: bool) -> io::Result<()> {
     let mut path = Vec::new();
     let shown = entry.path.as_os_str().as_encoded_bytes();
-    let shown = shown.strip_prefix(b"./").unwrap_or(shown);
+    let shown = match shown {
+        [b'.', separator, rest @ ..] if sys::is_separator(*separator) => rest,
+        _ => shown,
+    };
     escape(&mut path, shown, true, false, false);
     flat_symbols(out, &path, &entry.symbols, "", hide_lines)?;
     for child in &entry.children {
