@@ -93,8 +93,8 @@ Good to know:
 - Add --gitignore if there may be build output or dependencies.
 - --symbol, --signature and --grep take regular expressions that match anywhere,
   so use ^ and $ for exact names. --refs takes exact names: A,B or Type.method.
-- Exit status 1 with `no matches' means that the search worked and found nothing.
-  A `hint:' on stderr says what to try instead.
+- `no matches', with exit status 1, means that the search worked and found nothing.
+  A `hint:' on stderr says what to try instead, so do not discard that.
 - -h is not help but file sizes, as in tree. Use --help, or --help --refs for the
   details of an option.
 ";

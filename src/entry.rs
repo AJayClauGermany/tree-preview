@@ -157,6 +157,8 @@ pub struct Totals {
     /// Whether there are files whose symbols have not been counted, since
     /// there was no room to list them.
     pub files_without_symbols: bool,
+    /// For a search without matches, how many files it has looked into.
+    pub searched_in_vain: Option<usize>,
 }
 
 impl Totals {

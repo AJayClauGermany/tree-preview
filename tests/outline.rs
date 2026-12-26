@@ -324,7 +324,13 @@ fn summaries_take_one_line_per_file() {
 fn finding_nothing_is_an_error_of_its_own() {
     let (code, text) = run(&["--symbol", "no_such_thing"]);
     assert_eq!(code, 1);
-    assert!(text.contains("no matches in 28 searched files"), "{text}");
+    let verdict = "no matches in 28 searched files";
+    assert!(text.contains(&format!("0 symbols: {verdict}\n")), "{text}");
+    // Once, wherever it is.
+    for args in [&["--flat"][..], &["-J"], &["--noreport"], &[]] {
+        let (_, text) = run(&[&["--symbol", "no_such_thing"], args].concat());
+        assert_eq!(text.matches(verdict).count(), 1, "{text}");
+    }
 }
 
 #[test]

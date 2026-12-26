@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
-use cli::{Command, Options, SortBy};
+use cli::{Command, Format, Options, SortBy};
 use color::Colors;
 use entry::{Entry, FileType, Omitted, Totals};
 use outline::{Outcome, OutlineOptions, Outliner};
@@ -130,7 +130,7 @@ fn run(opts: &mut Options) -> Result<ExitCode, String> {
     if !is_early {
         sum_sizes(&mut roots, opts);
     }
-    let totals = match totals {
+    let mut totals = match totals {
         Some(before) => Totals {
             symbols: Totals::of(&roots).symbols,
             files_without_symbols: roots.iter().any(has_omitted_files) || unlisted.files > 0,
@@ -141,6 +141,15 @@ fn run(opts: &mut Options) -> Result<ExitCode, String> {
     if is_filter || !is_summary {
         shorten(&mut roots, opts, &mut unlisted, &mut hints);
     }
+
+    // An empty result should not be mistaken for one that searched nothing, not
+    // even by those who only look at the standard output.
+    let is_in_report = opts.format == Format::Text
+        && !is_flat
+        && !opts.no_report
+        && !opts.dos
+        && opts.output.is_none();
+    totals.searched_in_vain = (found_nothing && is_in_report).then_some(outcome.searched);
 
     let write_error = |err: io::Error| match &opts.output {
         Some(file) => format!("{}: {err}", file.display()),
@@ -158,11 +167,12 @@ fn run(opts: &mut Options) -> Result<ExitCode, String> {
         .and_then(|()| out.flush())
         .map_err(write_error)?;
     if found_nothing {
-        // An empty result should not be mistaken for one that searched nothing.
-        eprintln!(
-            "tree-preview: no matches in {} searched files",
-            outcome.searched
-        );
+        if !is_in_report {
+            eprintln!(
+                "tree-preview: no matches in {} searched files",
+                outcome.searched
+            );
+        }
         let outline = opts.outline.as_ref();
         hints.extend(outline.and_then(|o| nothing_found_hint(o, opts, &outcome)));
     } else if opts.limit.is_none() && totals.symbols > MANY_SYMBOLS {

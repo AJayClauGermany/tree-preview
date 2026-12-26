@@ -180,6 +180,9 @@ impl Renderer<'_> {
         if !self.opts.no_report && !self.opts.dos {
             writeln!(out)?;
             self.report(out, totals)?;
+            if let Some(searched) = totals.searched_in_vain {
+                write!(out, ": no matches in {searched} searched files")?;
+            }
             writeln!(out)?;
         }
         Ok(())
