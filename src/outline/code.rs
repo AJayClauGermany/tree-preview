@@ -220,6 +220,7 @@ impl Extractor<'_> {
             context: false,
             doc: None,
             body: None,
+            omitted: 0,
             owner: def.owner,
             is_detail: def.is_detail,
             extent: start.min(node.start)..node.end,

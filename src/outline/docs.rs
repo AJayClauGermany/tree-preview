@@ -3,7 +3,10 @@
 //! This works on lines of text rather than on syntax, since what documents what
 //! is a matter of layout in nearly every language.
 
-use ast_grep_language::SupportLang;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ast_grep_language::{Language, SupportLang};
 
 use super::Symbol;
 
@@ -93,6 +96,51 @@ pub fn of_file(lang: SupportLang, source: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// How many files to try for a description of the directory they are in.
+const MAX_TRIES: usize = 8;
+
+/// The documentation of a directory, from the file most likely to have it.
+pub fn of_dir(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_string_lossy().replace('-', "_");
+    let mut files: Vec<(usize, PathBuf)> = Vec::new();
+    for (dir, is_source) in [(dir.to_owned(), false), (dir.join("src"), true)] {
+        for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = file.path();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let rank = match stem.to_ascii_lowercase().as_str() {
+                "lib" | "mod" | "__init__" | "doc" | "index" | "package-info" => 0,
+                "main" => 1,
+                _ if *stem == *name => 1,
+                "readme" if !is_source => 2,
+                _ if is_source => continue,
+                stem if stem.contains("test") => 4,
+                _ => 3,
+            };
+            files.push((rank, path));
+        }
+    }
+    files.retain(|(_, path)| SupportLang::from_path(path).is_some());
+    files.sort();
+    files.iter().take(MAX_TRIES).find_map(|(_, path)| {
+        let lang = SupportLang::from_path(path)?;
+        let source = fs::read(path).ok()?;
+        let source = String::from_utf8_lossy(&source);
+        if lang == SupportLang::Markdown {
+            of_readme(&source)
+        } else {
+            of_file(lang, &source)
+        }
+    })
+}
+
+/// The first sentence of prose, after headings, badges and the like.
+fn of_readme(source: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let is_prose = |line: &&str| line.trim_start().starts_with(|c: char| c.is_alphanumeric());
+    let start = lines.iter().position(is_prose)?;
+    first_sentence(&lines[start..])
 }
 
 fn is_comment(lang: SupportLang, line: &str) -> bool {

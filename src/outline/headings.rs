@@ -52,6 +52,7 @@ fn nest(
             context: false,
             doc: None,
             body: None,
+            omitted: 0,
             owner: None,
             is_detail: false,
             extent: h.range.clone(),

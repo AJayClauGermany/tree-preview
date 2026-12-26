@@ -1,6 +1,7 @@
 //! Builds the tree of entries, from the filesystem or from a list of paths,
 //! applying the listing and sorting options along the way.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -38,6 +39,12 @@ pub struct Walker<'o> {
     /// Directories already listed, to avoid following links in circles.
     visited: HashSet<(u64, u64)>,
     root_device: u64,
+    /// Whether to only count what the ignore files are about.
+    is_counting: bool,
+    is_in_ignored: bool,
+    /// How many of the listed files `--gitignore` would leave out.
+    pub ignored: Cell<usize>,
+    pub listed: Cell<usize>,
 }
 
 impl<'o> Walker<'o> {
@@ -57,6 +64,10 @@ impl<'o> Walker<'o> {
             root: Default::default(),
             visited: HashSet::new(),
             root_device: 0,
+            is_counting: opts.outline.is_some() && !opts.gitignore && opts.from_file.is_none(),
+            is_in_ignored: false,
+            ignored: Cell::new(0),
+            listed: Cell::new(0),
         }
     }
 
@@ -106,12 +117,12 @@ impl<'o> Walker<'o> {
 
         let absolute = fs::canonicalize(root).unwrap_or_default();
         self.root = (entry.path.clone(), absolute);
-        if self.opts.gitignore && self.opts.from_file.is_none() {
+        if (self.opts.gitignore || self.is_counting) && self.opts.from_file.is_none() {
             self.load_ignore_files_above();
         }
         for file in &self.opts.gitfiles {
             self.ignores.push(Ignore {
-                rules: load_ignore_file(&entry.path, Path::new(file)),
+                rules: load_ignore_file(&entry.path, Path::new(file), true),
                 is_above: false,
             });
         }
@@ -148,7 +159,7 @@ impl<'o> Walker<'o> {
         for (dir, file) in files.into_iter().rev() {
             if file.is_file() {
                 self.ignores.push(Ignore {
-                    rules: load_ignore_file(dir, &file),
+                    rules: load_ignore_file(dir, &file, self.opts.gitignore),
                     is_above: true,
                 });
             }
@@ -160,7 +171,7 @@ impl<'o> Walker<'o> {
     /// `is_matched` tells that `-P` does not apply to them, because it already
     /// matched a directory they are in.
     fn list(&mut self, dir: &mut Entry, depth: usize, is_matched: bool) {
-        if self.opts.level.is_some_and(|level| depth > level) {
+        if self.level().is_some_and(|level| depth > level) {
             dir.children.clear();
             return;
         }
@@ -188,11 +199,11 @@ impl<'o> Walker<'o> {
                 && self.is_included(&dir.path, true);
 
         let (ignores, infos) = (self.ignores.len(), self.infos.len());
-        if self.opts.gitignore && is_real {
+        if (self.opts.gitignore || self.is_counting) && is_real {
             let file = dir.path.join(".gitignore");
             if file.is_file() {
                 self.ignores.push(Ignore {
-                    rules: load_ignore_file(&dir.path, &file),
+                    rules: load_ignore_file(&dir.path, &file, self.opts.gitignore),
                     is_above: false,
                 });
             }
@@ -247,7 +258,7 @@ impl<'o> Walker<'o> {
         }
         let meta = child.link.as_ref().and_then(|l| l.meta);
         // Not a problem where we would not go any deeper anyway.
-        let is_deepest = self.opts.level.is_some_and(|level| depth >= level);
+        let is_deepest = self.level().is_some_and(|level| depth >= level);
         if let Some(target) = meta
             && !is_deepest
             && self.visited.contains(&sys::identity(&child.path, &target))
@@ -259,7 +270,17 @@ impl<'o> Walker<'o> {
         if self.opts.one_filesystem && device != self.root_device {
             return;
         }
+        let was_in_ignored = self.is_in_ignored;
+        self.is_in_ignored |= self.is_counting && self.is_ignored(child, true);
         self.list(child, depth + 1, is_matched);
+        self.is_in_ignored = was_in_ignored;
+    }
+
+    /// How deep to go. A summary also describes the directories that are too
+    /// deep to be listed, and so needs to know what is in them.
+    fn level(&self) -> Option<usize> {
+        let is_summary = self.opts.outline.as_ref().is_some_and(|o| o.summary);
+        self.opts.level.filter(|_| !is_summary)
     }
 
     fn info_for(&self, entry: &Entry) -> Vec<String> {
@@ -294,10 +315,20 @@ impl<'o> Walker<'o> {
             return false;
         }
         let path = entry.path.as_os_str();
-        if matches_any(&self.exclude, path, is_dir) || self.is_ignored(entry, is_dir) {
+        if matches_any(&self.exclude, path, is_dir) || o.gitignore && self.is_ignored(entry, is_dir)
+        {
             return false;
         }
-        is_dir || parent_matched || self.include.is_empty() || self.is_included(&entry.path, is_dir)
+        let is_listed = is_dir
+            || parent_matched
+            || self.include.is_empty()
+            || self.is_included(&entry.path, is_dir);
+        if self.is_counting && is_listed && !is_dir {
+            let is_ignored = self.is_in_ignored || self.is_ignored(entry, is_dir);
+            self.listed.update(|n| n + 1);
+            self.ignored.update(|n| n + usize::from(is_ignored));
+        }
+        is_listed
     }
 
     fn is_ignored(&self, entry: &Entry, is_dir: bool) -> bool {
@@ -339,13 +370,17 @@ fn matches_any(patterns: &[Pattern], path: &OsStr, is_dir: bool) -> bool {
     patterns.iter().any(|p| p.matches(path, is_dir))
 }
 
-fn load_ignore_file(base: &Path, file: &Path) -> Gitignore {
+fn load_ignore_file(base: &Path, file: &Path, reports: bool) -> Gitignore {
     let mut builder = GitignoreBuilder::new(base);
-    if let Some(err) = builder.add(file) {
+    if let Some(err) = builder.add(file)
+        && reports
+    {
         eprintln!("tree-preview: {err}");
     }
     builder.build().unwrap_or_else(|err| {
-        eprintln!("tree-preview: {}: {err}", file.display());
+        if reports {
+            eprintln!("tree-preview: {}: {err}", file.display());
+        }
         Gitignore::empty()
     })
 }
@@ -505,7 +540,7 @@ fn parse_tabs(list: &[u8], links: bool) -> Vec<Entry> {
     root.finish().children
 }
 
-fn sort(entries: &mut Vec<Entry>, opts: &Options) {
+pub fn sort(entries: &mut Vec<Entry>, opts: &Options) {
     if opts.sort == SortBy::None {
         return;
     }

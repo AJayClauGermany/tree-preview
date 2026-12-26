@@ -1,10 +1,11 @@
-//! Finding places inside of code, for `--ast` and `--refs`.
+//! Finding places inside of code, for `--ast`, `--refs`, `--grep` and `--at`.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use ast_grep_core::Pattern;
 use ast_grep_language::{Language, LanguageExt, SupportLang};
+use regex::Regex;
 
 use super::{Kind, LANGS, Node, Symbol, is_permissive, last_line};
 
@@ -103,16 +104,18 @@ pub fn add_matches(symbols: &mut Vec<Symbol>, root: &Node, patterns: &[Pattern],
     }
 }
 
+/// The `c` of `a.b.c`, `a::b::c` or `a->c`.
+pub fn last_part(name: &str) -> &str {
+    name.rsplit(['.', ':', '>']).next().unwrap_or(name)
+}
+
 /// Adds the places where one of the names is mentioned in code, as opposed to in
 /// strings and comments.
 pub fn add_refs(symbols: &mut Vec<Symbol>, root: &Node, names: &[String], source: &str) {
     // Compare the last part of qualified names first, as it is a node.
     let names: Vec<(&str, &str)> = names
         .iter()
-        .map(|name| {
-            let last = name.rsplit(['.', ':', '>']).next().unwrap_or(name);
-            (name.as_str(), last)
-        })
+        .map(|name| (name.as_str(), last_part(name)))
         .collect();
     let mut pending = vec![root.clone()];
     while let Some(node) = pending.pop() {
@@ -187,18 +190,25 @@ fn add(symbols: &mut Vec<Symbol>, found: &Node, name: Option<&str>, source: &str
             && line == symbol.lines.0
             && has_word(&symbol.signature, name)
         {
-            symbol.matched = true;
-            // What it is defined as is of interest too, like in any other use.
-            let has_value = matches!(symbol.kind, Kind::Const | Kind::Var | Kind::Field);
-            if has_value && symbol.lines.0 == symbol.lines.1 {
-                symbol.signature = whole_line(source, &range, false);
-            }
+            mark(symbol, &range, source);
         } else {
             add(&mut symbol.children, found, name, source);
         }
         return;
     }
     let lines = (line, last_line(found));
+    let text = whole_line(source, &range, lines.0 != lines.1);
+    insert(symbols, name.unwrap_or_default(), text, lines, range);
+}
+
+/// Adds a place in the code among the symbols around it.
+fn insert(
+    symbols: &mut Vec<Symbol>,
+    name: &str,
+    signature: String,
+    lines: (usize, usize),
+    range: Range<usize>,
+) {
     if symbols
         .iter()
         .any(|s| s.kind == Kind::Match && s.lines == lines)
@@ -207,22 +217,125 @@ fn add(symbols: &mut Vec<Symbol>, found: &Node, name: Option<&str>, source: &str
     }
     let symbol = Symbol {
         kind: Kind::Match,
-        name: name.unwrap_or_default().to_owned(),
-        signature: whole_line(source, &range, lines.0 != lines.1),
+        name: name.to_owned(),
+        signature,
         lines,
         children: Vec::new(),
         context: false,
         doc: None,
         body: None,
+        omitted: 0,
         owner: None,
         is_detail: false,
         extent: range.clone(),
         node: range,
         matched: true,
     };
-    // Keep source order among the symbols around it.
+    // Keep source order.
     let at = symbols.partition_point(|s| s.extent.start <= symbol.extent.start);
     symbols.insert(at, symbol);
+}
+
+/// A line that `--grep` or `--at` is about.
+pub struct Line {
+    /// Counted from 1.
+    pub number: usize,
+    /// What was found on it, or for `--at` all of it.
+    pub range: Range<usize>,
+    /// Whether to show the definition that it is in, rather than the line.
+    pub wants_container: bool,
+    /// Whether it was asked for by its number, whatever is on it.
+    pub is_numbered: bool,
+}
+
+/// The lines that match, like grep would list them.
+pub fn matching_lines(source: &str, pattern: &Regex) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, line) in source.split_inclusive('\n').enumerate() {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        if let Some(found) = pattern.find(text) {
+            lines.push(Line {
+                number: i + 1,
+                range: start + found.start()..start + found.end(),
+                wants_container: false,
+                is_numbered: false,
+            });
+        }
+        start += line.len();
+    }
+    lines
+}
+
+/// The lines with these numbers. Those past the end are left out.
+pub fn numbered_lines(source: &str, numbers: &[usize], wants_container: bool) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, line) in source.split_inclusive('\n').enumerate() {
+        if numbers.contains(&(i + 1)) {
+            let indent = line.len() - line.trim_start().len();
+            let end = line.trim_end().len();
+            lines.push(Line {
+                number: i + 1,
+                range: start + indent.min(end)..start + end,
+                wants_container,
+                is_numbered: true,
+            });
+        }
+        start += line.len();
+    }
+    lines
+}
+
+/// Files a line under the innermost symbol that it is part of.
+pub fn add_line(symbols: &mut Vec<Symbol>, line: &Line, source: &str) {
+    let is_inside = |s: &Symbol| s.lines.0 <= line.number && line.number <= s.lines.1;
+    let container = symbols
+        .iter_mut()
+        .filter(|s| s.kind != Kind::Match && is_inside(s))
+        .filter(|s| !(line.wants_container && s.is_detail))
+        .min_by_key(|s| s.lines.1 - s.lines.0);
+    let Some(symbol) = container else {
+        // Neighbours are taken together, unless they are to be told apart.
+        let above = symbols.iter_mut().find(|s| {
+            s.kind == Kind::Match && s.lines.1 + 1 == line.number && line.wants_container
+        });
+        if let Some(above) = above {
+            if above.lines.0 == above.lines.1 {
+                above.signature.push_str(" …");
+            }
+            above.lines.1 = line.number;
+            above.extent.end = line.range.end;
+            return;
+        }
+        if line.wants_container && line.range.is_empty() {
+            return;
+        }
+        let text = whole_line(source, &line.range, false);
+        let lines = (line.number, line.number);
+        return insert(symbols, "", text, lines, line.range.clone());
+    };
+    let is_leaf = symbol.children.iter().all(|s| s.is_detail);
+    if line.wants_container && is_leaf {
+        symbol.matched = true;
+    } else if line.number == symbol.lines.0
+        && (line.is_numbered || symbol.signature.contains(&source[line.range.clone()]))
+    {
+        mark(symbol, &line.range, source);
+    } else {
+        add_line(&mut symbol.children, line, source);
+    }
+}
+
+/// Marks a symbol as found by the line that it starts on.
+fn mark(symbol: &mut Symbol, range: &Range<usize>, source: &str) {
+    symbol.matched = true;
+    // What it is defined as is of interest too, like in any other use.
+    let has_value = matches!(symbol.kind, Kind::Const | Kind::Var | Kind::Field);
+    if has_value && symbol.lines.0 == symbol.lines.1 {
+        symbol.signature = whole_line(source, range, false);
+    }
 }
 
 fn has_word(text: &str, word: &str) -> bool {

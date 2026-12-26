@@ -44,9 +44,12 @@ alias tree=tree-preview
 | To … | Run |
 | --- | --- |
 | get to know a project | `tree-preview --gitignore --summary` |
+| see what each directory is for | `tree-preview --summary -L 1` |
 | list what a file defines | `tree-preview --outline src/main.rs` |
 | read one definition | `tree-preview --symbol '^Server.run$' --body src` |
 | find where something is used | `tree-preview --refs run src` |
+| find any text, also in comments and strings | `tree-preview --grep 'not found' src` |
+| see what a line is part of | `tree-preview --at src/main.rs:42` |
 | find calls of a certain shape | `tree-preview --ast '$X.run($$$)' src` |
 | find subclasses | `tree-preview --kind class --signature '\bBase\b' src` |
 | list the fields of a type | `tree-preview --kind field --symbol '^Server\.' src` |
@@ -68,15 +71,34 @@ $ tree-preview --refs newTransferWriter -I '*_test.go'
     └── func newTransferWriter(r any) (t *transferWriter, err error)  [80-157]
 ```
 
+`--at -` does the same for the output of other programs: `grep -n`, compilers, stack
+traces, or a diff.
+
+```sh
+git diff | tree-preview --at -                  # which functions did I change?
+cargo check 2>&1 | tree-preview --at - --body   # the source of all that has errors
+```
+
+The largest files of a project, wherever they are:
+
+```sh
+tree-preview --gitignore --summary --flat -s --sort=size --limit 9
+```
+
+`--limit N` fits any output into about N lines. Unlike with `head`, that is an
+overview of everything, in which `[+12 files]` stands for what was left out.
+
 Any of these options turns the outline on. Arguments can then be files as well as
 directories.
 
 | Option | Effect |
 | --- | --- |
 | `--outline` | List signatures and headings |
-| `--summary` | One line per file: length, names defined, first sentence of its documentation |
+| `--summary` | One line per file: length, names defined, first sentence of its documentation. With `-L` or `--limit`, also one per directory that is not opened |
 | `--symbol REGEX` | Only definitions with a matching name, such as `run` or `Server.run`, and what is inside them |
 | `--refs NAME,NAME` | Every use of these names in code, but not in comments or strings |
+| `--grep REGEX` | Every matching line, in any kind of text file |
+| `--at FILE:LINE` | What this line is part of; `-` reads places from standard input |
 | `--signature REGEX` | Only definitions with a matching signature: base classes, parameters, types |
 | `--kind function,struct` | Only these kinds of symbols |
 | `--ast PATTERN` | Structural search with an [ast-grep pattern](https://ast-grep.github.io/guide/pattern-syntax.html) |
@@ -88,9 +110,10 @@ directories.
 | `--flat` | Print `path:first-last: signature` lines instead of a tree |
 | `--no-lines` | Leave out the line numbers |
 
-`--symbol`, `--refs`, `--signature`, `--kind` and `--ast` work like a search: files
-without a match are left out, and the exit status is 1 if nothing was found. They
-combine with each other and with all of the regular `tree` options, including `-J`
+`--symbol`, `--refs`, `--grep`, `--at`, `--signature`, `--kind` and `--ast` work like
+a search: files without a match are left out, and the exit status is 1 if nothing was
+found. A `hint:` on standard error then says what else to try, such as a similar name
+that does exist. They combine with each other and with all of the regular `tree` options, including `-J`
 for JSON.
 
 `--refs` goes by name. It does not know types, so that different things of the same
@@ -105,24 +128,39 @@ Ruby, Rust, Scala, Solidity, Swift, TypeScript, YAML and Zig, including JSX and 
 Scripts without an extension are recognised by their `#!` line. Other files are
 listed without an outline.
 
+### Help
+
+`--help` fits on one screen and leads to the rest:
+
+| Command | Shows |
+| --- | --- |
+| `--help` | What there is, by what you want to do |
+| `--help agents` | The shortest way to an answer, for AI agents |
+| `--help search`, `listing`, `output`, … | One topic |
+| `--help --refs`, `--help -P` or `--refs --help` | One option, with examples |
+| `--help all` | Every option |
+
 ### For AI agents
 
-`tree-preview --help` starts with the recipes above. To have an agent use the tool,
-put something like this into the `AGENTS.md` or `CLAUDE.md` of a project:
+Agents find `--help agents` through `--help`. To have them use the tool to begin with,
+add that page to the `AGENTS.md` or `CLAUDE.md` of a project:
 
-```markdown
-Use `tree-preview` to find your way around the code, before reading whole files:
-- `tree-preview --gitignore --summary DIR`: what is in each file
-- `tree-preview --outline FILE`: signatures with their line numbers
-- `tree-preview --symbol '^Type.method$' --body DIR`: source of a definition
-- `tree-preview --refs NAME DIR`: all uses, with the function each one is in
-- `--kind class --signature '\bBase\b'`: subclasses; `-I 'pattern|pattern'`: leave out files
-Exit status 1 with "no matches" means that the search worked and found nothing.
+```sh
+tree-preview --help agents >> AGENTS.md
 ```
+
+### Speed
+
+Searches only parse the files that contain the words that are looked for. In the
+source code of Go, with 12,000 files, `--refs` and `--grep` take between 0.1 and 1
+second on 4 cores. `--outline`, and searches without any fixed word in them such as
+`--kind` alone, parse everything, which takes 4 seconds there. `--limit` avoids that for
+`--outline` and `--summary`, by only parsing the files that it has room for.
 
 ## Compatibility with `tree`
 
-Without the options above, output and exit status are the same as those of
+Without the options above, and apart from `--help`, output and exit status are the
+same as those of
 [`tree` 2.3.2](https://github.com/Old-Man-Programmer/tree). The tests compare the two
 byte for byte on Linux and macOS, over 190 combinations of options in several
 locales and colour settings.
@@ -170,6 +208,9 @@ The comparison is skipped unless `tree` 2.3.2 is on the `PATH`; Homebrew has it,
 | `src/cli.rs` | Command line options |
 | `src/walk.rs` | Building the tree: listing, filtering, sorting |
 | `src/pattern.rs`, `src/info.rs` | `-P` and `-I` patterns, `.info` files |
+| `src/help.rs` | All of the help, put together from one table of options |
+| `src/places.rs` | Finding places in the output of other programs, for `--at` |
+| `src/limit.rs` | Shortening the output, for `--limit` |
 | `src/outline/` | Extracting symbols from files, and searching them |
 | `src/render/` | Text, JSON, XML and HTML output |
 | `src/sys/` | What differs between Unix and Windows |

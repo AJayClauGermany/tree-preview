@@ -9,14 +9,17 @@ mod code;
 mod docs;
 mod headings;
 mod languages;
+mod needles;
 mod search;
+mod similar;
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ast_grep_core::Pattern;
 use ast_grep_core::tree_sitter::StrDoc;
@@ -25,6 +28,16 @@ use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 
 use crate::entry::{Entry, FileType};
+use crate::places::FileLines;
+use needles::Needles;
+
+/// The number of letters to change to get from one word to the other.
+pub fn edits(a: &str, b: &str) -> usize {
+    similar::edits(
+        &a.chars().collect::<Vec<_>>(),
+        &b.chars().collect::<Vec<_>>(),
+    )
+}
 
 type Node<'t> = ast_grep_core::Node<'t, StrDoc<SupportLang>>;
 
@@ -174,6 +187,10 @@ impl Kind {
         matches!(self, Kind::Field | Kind::Variant | Kind::Import)
     }
 
+    fn bit(self) -> u32 {
+        1 << self as u32
+    }
+
     /// Whether `--kind wanted` selects symbols of this kind.
     fn satisfies(self, wanted: Kind) -> bool {
         self == wanted || self == Kind::Method && wanted == Kind::Function
@@ -195,6 +212,8 @@ pub struct Symbol {
     pub doc: Option<String>,
     /// The source code, line by line, with `--body`.
     pub body: Option<Vec<String>>,
+    /// How many symbols inside of it `--limit` has left out.
+    pub omitted: usize,
     /// The type that a method belongs to, where it is not defined inside it.
     owner: Option<String>,
     /// Too numerous to show unless asked for.
@@ -214,6 +233,12 @@ impl Symbol {
             Some(owner) if !self.name.contains(['.', ':']) => format!("{owner}.{}", self.name),
             _ => self.name.clone(),
         }
+    }
+
+    /// Like [`Symbol::count`], including those that were left out.
+    pub fn count_all(&self) -> usize {
+        let below: usize = self.children.iter().map(Symbol::count_all).sum();
+        usize::from(!self.context) + self.omitted + below
     }
 
     /// The number of symbols in this subtree that were asked for.
@@ -238,6 +263,11 @@ pub struct OutlineOptions {
     pub signature: Option<String>,
     pub ast: Option<String>,
     pub refs: Vec<String>,
+    pub grep: Option<String>,
+    /// `--at`, as given.
+    pub at: Vec<OsString>,
+    /// The lines that `--at` is about.
+    pub places: HashMap<PathBuf, FileLines>,
     pub detail: bool,
     pub depth: Option<usize>,
     pub hide_lines: bool,
@@ -258,16 +288,47 @@ impl OutlineOptions {
 
     /// Whether to look for places in the code rather than for definitions.
     fn finds_uses(&self) -> bool {
-        self.ast.is_some() || !self.refs.is_empty()
+        self.ast.is_some() || !self.refs.is_empty() || self.finds_text()
+    }
+
+    /// Whether to look for lines of text, which any kind of file has.
+    fn finds_text(&self) -> bool {
+        self.grep.is_some() || !self.at.is_empty()
     }
 }
 
 /// How a run of the [`Outliner`] went.
+#[derive(Default)]
 pub struct Outcome {
-    /// Whether every file could be read.
-    pub ok: bool,
-    /// How many files were parsed.
+    /// Whether some file could not be read.
+    pub failed: bool,
+    /// How many files were looked into.
     pub searched: usize,
+    /// How many of them mention what was searched for, in whatever way.
+    pub mentioned: usize,
+    /// Which kinds of symbols there were before `--kind` was applied, as bits.
+    kinds: u32,
+    /// Names in the files that look like the one that was not found.
+    pub similar: Vec<String>,
+}
+
+impl Outcome {
+    fn merge(self, other: Self) -> Self {
+        Outcome {
+            failed: self.failed || other.failed,
+            searched: self.searched + other.searched,
+            mentioned: self.mentioned + other.mentioned,
+            kinds: self.kinds | other.kinds,
+            similar: self.similar,
+        }
+    }
+
+    /// The names of the kinds that `--kind` could have been given.
+    pub fn kinds(&self) -> Vec<&'static str> {
+        let mut kinds = Kind::names();
+        kinds.retain(|name| Kind::parse(name).is_some_and(|kind| self.kinds & kind.bit() != 0));
+        kinds
+    }
 }
 
 /// [`OutlineOptions`] made ready for use.
@@ -277,17 +338,25 @@ pub struct Outliner<'o> {
     signature: Option<Regex>,
     /// The `--ast` pattern as parsed by each language that can make sense of it.
     ast: Option<HashMap<SupportLang, Vec<Pattern>>>,
+    grep: Option<Regex>,
+    /// What a file needs to contain for `--ast`, `--refs` or `--grep`.
+    uses: Needles,
+    /// What it needs to contain for `--symbol` and `--signature`.
+    names: Needles,
 }
 
 impl<'o> Outliner<'o> {
     pub fn new(opts: &'o OutlineOptions, ignore_case: bool) -> Result<Self, String> {
         if opts.body && !opts.is_search() {
             return Err(
-                "--body needs --symbol, --kind, --signature or --ast to say what to print".into(),
+                "--body needs --symbol, --kind, --signature, --ast or --at to say what to print"
+                    .into(),
             );
         }
-        if opts.summary && (opts.is_search() || opts.flat) {
-            return Err("--summary cannot be combined with --flat or a search".into());
+        if opts.summary && opts.is_search() {
+            return Err("--summary cannot be combined with a search; \
+                 leave it out to see the matches, or narrow it down with -P or --lang"
+                .into());
         }
         let regex = |option: &str, pattern: &Option<String>| match pattern {
             Some(pattern) => RegexBuilder::new(pattern)
@@ -301,11 +370,30 @@ impl<'o> Outliner<'o> {
             Some(pattern) => Some(search::compile(pattern, &opts.langs)?),
             None => None,
         };
+        let mut uses = Vec::new();
+        uses.extend(opts.ast.as_deref().map(Needles::of_code));
+        uses.extend(opts.refs.iter().map(|name| {
+            // Qualified names may be spread out in the source.
+            Needles::Word(search::last_part(name).to_owned())
+        }));
+        uses.extend(
+            opts.grep
+                .as_deref()
+                .map(|grep| Needles::of_regex(grep, ignore_case)),
+        );
+        if uses.is_empty() || !opts.at.is_empty() {
+            uses = vec![Needles::anything()];
+        }
+        let names = [&opts.symbol, &opts.signature].into_iter().flatten();
+        let names = names.map(|name| Needles::of_regex(name, ignore_case));
         Ok(Outliner {
             opts,
             symbol: regex("symbol", &opts.symbol)?,
             signature: regex("signature", &opts.signature)?,
             ast,
+            grep: regex("grep", &opts.grep)?,
+            uses: Needles::Any(uses),
+            names: Needles::All(names.collect()),
         })
     }
 
@@ -316,20 +404,23 @@ impl<'o> Outliner<'o> {
         for root in roots.iter_mut() {
             collect_files(root, &mut files);
         }
-        let outcome = files
-            .into_par_iter()
+        let mut outcome = files
+            .par_iter_mut()
             .map(|entry| self.outline_entry(entry))
-            .reduce(
-                || Outcome {
-                    ok: true,
-                    searched: 0,
-                },
-                |a, b| Outcome {
-                    ok: a.ok && b.ok,
-                    searched: a.searched + b.searched,
-                },
-            );
+            .reduce(Outcome::default, Outcome::merge);
+        let found_nothing = files.iter().all(|entry| entry.symbols.is_empty());
+        if self.opts.is_search() && found_nothing && outcome.mentioned == 0 {
+            outcome.similar = self.similar_names(&files);
+        }
 
+        if self.opts.summary {
+            let mut dirs = Vec::new();
+            for root in roots.iter_mut() {
+                collect_closed_dirs(root, &mut dirs);
+            }
+            dirs.into_par_iter()
+                .for_each(|dir| dir.doc = docs::of_dir(&dir.path));
+        }
         if self.opts.is_search() || !self.opts.langs.is_empty() {
             for root in roots.iter_mut() {
                 self.drop_unmatched(root);
@@ -346,47 +437,28 @@ impl<'o> Outliner<'o> {
     }
 
     fn outline_entry(&self, entry: &mut Entry) -> Outcome {
-        let mut outcome = Outcome {
-            ok: true,
-            searched: 0,
-        };
-        let by_name = SupportLang::from_path(&entry.path);
-        if by_name.is_some_and(|lang| !self.is_wanted(lang, &entry.path))
-            || by_name.is_none() && entry.path.extension().is_some()
-        {
-            return outcome;
-        }
-        let source = match by_name {
-            Some(_) => fs::read(&entry.path),
-            // Do not read all of what may be a large binary file.
-            None => read_script(&entry.path),
-        };
-        match source {
-            Ok(source) => {
-                let Some(lang) = by_name.or_else(|| lang_of_shebang(&source)) else {
-                    return outcome;
-                };
-                if by_name.is_some() || self.is_wanted(lang, &entry.path) {
-                    let is_header = entry.path.extension().is_some_and(|ext| ext == "h");
-                    // Headers may be either; the C++ grammar copes with both.
-                    let lang = if is_header { SupportLang::Cpp } else { lang };
-                    self.fill_in(entry, lang, &String::from_utf8_lossy(&source));
-                    outcome.searched = 1;
-                }
-            }
+        let mut outcome = Outcome::default();
+        let (lang, source) = match self.read(&entry.path) {
+            Ok(Some(found)) => found,
+            Ok(None) => return outcome,
             Err(err) => {
                 eprintln!("tree-preview: {}: {err}", entry.path.display());
-                outcome.ok = false;
+                outcome.failed = true;
+                return outcome;
             }
-        }
-        outcome
-    }
-
-    fn fill_in(&self, entry: &mut Entry, lang: SupportLang, source: &str) {
+        };
+        outcome.searched = 1;
         entry.is_outlined = true;
-        let mut symbols = self.outline(lang, source);
-        if self.opts.doc || self.opts.summary {
-            entry.doc = docs::of_file(lang, source);
+        let is_header = entry.path.extension().is_some_and(|ext| ext == "h");
+        // Headers may be either; the C++ grammar copes with both.
+        let lang = lang.map(|lang| if is_header { SupportLang::Cpp } else { lang });
+        let source = String::from_utf8_lossy(&source);
+        let places = self.opts.places.get(&entry.path);
+        let mut symbols = self.outline(lang, &source, places, &mut outcome);
+        if let Some(lang) = lang
+            && (self.opts.doc || self.opts.summary)
+        {
+            entry.doc = docs::of_file(lang, &source);
         }
         if self.opts.summary {
             entry.summary = Some(Summary {
@@ -396,6 +468,54 @@ impl<'o> Outliner<'o> {
             symbols.clear();
         }
         entry.symbols = symbols;
+        outcome
+    }
+
+    /// Reads a file along with its language, unless it is not to be looked into.
+    fn read(&self, path: &Path) -> io::Result<Option<(Option<SupportLang>, Vec<u8>)>> {
+        let takes_any = self.opts.finds_text() && self.opts.langs.is_empty();
+        let by_name = SupportLang::from_path(path).filter(|&lang| self.is_wanted(lang, path));
+        let source = if by_name.is_some() {
+            fs::read(path)?
+        } else if takes_any {
+            match read_text(path)? {
+                Some(source) => source,
+                None => return Ok(None),
+            }
+        } else if path.extension().is_some() {
+            return Ok(None);
+        } else {
+            // Do not read all of what may be a large binary file.
+            read_script(path)?
+        };
+        let lang = by_name.or_else(|| {
+            let is_script = path.extension().is_none();
+            let lang = is_script.then(|| lang_of_shebang(&source)).flatten();
+            lang.filter(|&lang| self.is_wanted(lang, path))
+        });
+        Ok((lang.is_some() || takes_any).then_some((lang, source)))
+    }
+
+    /// Looks for names like the ones that were not found, to suggest them.
+    fn similar_names(&self, files: &[&mut Entry]) -> Vec<String> {
+        let wanted: Vec<&str> = match &self.opts.symbol {
+            _ if !self.opts.refs.is_empty() => self.opts.refs.iter().map(String::as_str).collect(),
+            Some(symbol) => vec![symbol],
+            None => return Vec::new(),
+        };
+        let wanted: Vec<_> = wanted
+            .iter()
+            .filter_map(|w| similar::Wanted::new(w))
+            .collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let found = files
+            .par_iter()
+            .filter_map(|entry| self.read(&entry.path).ok().flatten())
+            .map(|(_, source)| similar::find(&wanted, &String::from_utf8_lossy(&source)))
+            .reduce(HashMap::new, similar::merge);
+        similar::best(found)
     }
 
     /// Whether files in this language are to be looked into.
@@ -415,25 +535,69 @@ impl<'o> Outliner<'o> {
                 || if self.opts.is_search() {
                     !child.symbols.is_empty()
                 } else {
-                    child.is_outlined
+                    child.is_outlined || !child.omitted.is_empty()
                 }
         });
     }
 
-    /// Extracts the symbols of one source file.
-    pub fn outline(&self, lang: SupportLang, source: &str) -> Vec<Symbol> {
-        let tree = lang.ast_grep(source);
-        let root = tree.root();
-        let mut symbols = if is_markup(lang) {
-            headings::extract(lang, &root, source)
-        } else {
-            code::extract(lang, &root, source)
-        };
-        if let Some(patterns) = self.ast.as_ref().and_then(|ast| ast.get(&lang)) {
-            search::add_matches(&mut symbols, &root, patterns, source);
+    /// Extracts the symbols of one source file, as far as they are asked for.
+    /// Without a language, those can only be lines that `--grep` or `--at` is
+    /// about.
+    fn outline(
+        &self,
+        lang: Option<SupportLang>,
+        source: &str,
+        places: Option<&FileLines>,
+        outcome: &mut Outcome,
+    ) -> Vec<Symbol> {
+        // Headings are not always spelled the way they are in the source.
+        let is_literal = lang.is_some_and(|lang| !is_markup(lang));
+        // The `companion object` of Kotlin is called that without saying so.
+        let is_literal =
+            is_literal && !(lang == Some(SupportLang::Kotlin) && source.contains("companion"));
+        let is_mentioned =
+            self.uses.may_match(source) && (!is_literal || self.names.may_match(source));
+        // Tests check that nothing is missed by not parsing the other files.
+        if !is_mentioned && !cfg!(debug_assertions) {
+            return Vec::new();
         }
-        if !self.opts.refs.is_empty() {
-            search::add_refs(&mut symbols, &root, &self.opts.refs, source);
+        let mut lines = Vec::new();
+        if let Some(grep) = &self.grep {
+            lines = search::matching_lines(source, grep);
+        }
+        if let Some(places) = places {
+            let named = search::numbered_lines(source, &places.named, self.opts.body);
+            lines.extend(named);
+            lines.extend(search::numbered_lines(source, &places.changed, true));
+        }
+        let only_finds_text = self.ast.is_none() && self.opts.refs.is_empty();
+        if self.opts.finds_text() && only_finds_text && lines.is_empty() {
+            return Vec::new();
+        }
+        let has_words = self.uses.may_match(source) && self.names.may_match(source);
+        outcome.mentioned = usize::from(has_words && self.is_selective());
+
+        let mut symbols = Vec::new();
+        if let Some(lang) = lang {
+            let tree = lang.ast_grep(source);
+            let root = tree.root();
+            symbols = if is_markup(lang) {
+                headings::extract(lang, &root, source)
+            } else {
+                code::extract(lang, &root, source)
+            };
+            if let Some(patterns) = self.ast.as_ref().and_then(|ast| ast.get(&lang)) {
+                search::add_matches(&mut symbols, &root, patterns, source);
+            }
+            if !self.opts.refs.is_empty() {
+                search::add_refs(&mut symbols, &root, &self.opts.refs, source);
+            }
+        }
+        for line in &lines {
+            search::add_line(&mut symbols, line, source);
+        }
+        if !self.opts.kinds.is_empty() {
+            outcome.kinds = kinds_of(&symbols);
         }
         let is_named = self.symbol.is_none() && self.signature.is_none();
         self.filter(&mut symbols, None, is_named, self.opts.kinds.is_empty());
@@ -444,7 +608,17 @@ impl<'o> Outliner<'o> {
             let lines: Vec<&str> = source.lines().collect();
             self.annotate(&mut symbols, lang, &lines);
         }
+        assert!(
+            is_mentioned || symbols.is_empty() || !self.opts.is_search(),
+            "matches without what was thought to be needed for them"
+        );
         symbols
+    }
+
+    /// Whether a file that mentions what is searched for tells anything.
+    fn is_selective(&self) -> bool {
+        // An empty text does not mention anything.
+        self.opts.is_search() && !(self.uses.may_match("") && self.names.may_match(""))
     }
 
     /// Whether what is inside of the symbols that were searched for is left out.
@@ -510,9 +684,12 @@ impl<'o> Outliner<'o> {
     }
 
     /// Adds documentation and source code.
-    fn annotate(&self, symbols: &mut [Symbol], lang: SupportLang, lines: &[&str]) {
+    fn annotate(&self, symbols: &mut [Symbol], lang: Option<SupportLang>, lines: &[&str]) {
         for symbol in symbols {
-            if self.opts.doc && symbol.kind != Kind::Match {
+            if let Some(lang) = lang
+                && self.opts.doc
+                && symbol.kind != Kind::Match
+            {
                 symbol.doc = docs::of_symbol(lang, lines, symbol);
             }
             // The place of a use is already shown in full, unless it is longer.
@@ -539,6 +716,23 @@ fn read_script(path: &Path) -> io::Result<Vec<u8>> {
         file.read_to_end(&mut source)?;
     }
     Ok(source)
+}
+
+/// Reads a file, unless it does not seem to be text.
+fn read_text(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let mut source = Vec::new();
+    file.by_ref().take(8000).read_to_end(&mut source)?;
+    if source.contains(&0) {
+        return Ok(None);
+    }
+    file.read_to_end(&mut source)?;
+    Ok(Some(source))
+}
+
+fn kinds_of(symbols: &[Symbol]) -> u32 {
+    let all = symbols.iter().filter(|s| s.kind != Kind::Match);
+    all.fold(0, |kinds, s| kinds | s.kind.bit() | kinds_of(&s.children))
 }
 
 /// Types say most about a file, then functions, then everything else.
@@ -604,6 +798,17 @@ fn telling_names(symbols: &[Symbol]) -> Vec<String> {
         }
     }
     names
+}
+
+/// Collects the directories that are not listed any further.
+fn collect_closed_dirs<'e>(entry: &'e mut Entry, dirs: &mut Vec<&'e mut Entry>) {
+    if entry.children.is_empty() && !entry.omitted.is_empty() {
+        dirs.push(entry);
+    } else {
+        for child in &mut entry.children {
+            collect_closed_dirs(child, dirs);
+        }
+    }
 }
 
 fn collect_files<'e>(entry: &'e mut Entry, files: &mut Vec<&'e mut Entry>) {

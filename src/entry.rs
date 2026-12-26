@@ -77,9 +77,66 @@ pub struct Entry {
     /// The first sentence of the documentation of the file, with `--doc`.
     pub doc: Option<String>,
     pub summary: Option<Summary>,
+    /// What is inside of this but was left out for the sake of brevity.
+    pub omitted: Omitted,
+}
+
+/// How much `--limit` has left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Omitted {
+    pub dirs: usize,
+    pub files: usize,
+    pub symbols: usize,
+}
+
+impl Omitted {
+    pub fn is_empty(&self) -> bool {
+        *self == Omitted::default()
+    }
+
+    pub fn add(&mut self, other: &Omitted) {
+        self.dirs += other.dirs;
+        self.files += other.files;
+        self.symbols += other.symbols;
+    }
+
+    /// Adds an entry and everything below it.
+    pub fn add_entry(&mut self, entry: &Entry) {
+        if entry.is_dir() {
+            self.dirs += 1 + entry.condensed;
+        } else {
+            self.files += 1;
+        }
+        self.add(&entry.omitted);
+        self.symbols += entry.symbols.iter().map(Symbol::count_all).sum::<usize>();
+        for child in &entry.children {
+            self.add_entry(child);
+        }
+    }
+}
+
+impl std::fmt::Display for Omitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let counts = [
+            (self.dirs, "directory", "directories"),
+            (self.files, "file", "files"),
+            (self.symbols, "symbol", "symbols"),
+        ];
+        let shown = counts.iter().filter(|(n, _, _)| *n > 0);
+        for (i, (n, one, many)) in shown.enumerate() {
+            let comma = if i > 0 { ", " } else { "" };
+            write!(f, "{comma}{n} {}", if *n == 1 { one } else { many })?;
+        }
+        Ok(())
+    }
 }
 
 impl Entry {
+    /// Whether nothing is listed inside of it.
+    pub fn is_closed(&self) -> bool {
+        self.children.is_empty() && self.symbols.is_empty()
+    }
+
     /// Whether this is a directory or a link to one.
     pub fn is_dir(&self) -> bool {
         self.file_type == FileType::Dir
@@ -97,6 +154,9 @@ pub struct Totals {
     pub files: usize,
     pub symbols: usize,
     pub size: u64,
+    /// Whether there are files whose symbols have not been counted, since
+    /// there was no room to list them.
+    pub files_without_symbols: bool,
 }
 
 impl Totals {
@@ -104,12 +164,16 @@ impl Totals {
         let mut totals = Totals::default();
         for root in roots {
             totals.size += root.meta.size;
+            totals.add_omitted(root);
             totals.add_children(root);
             match root.file_type {
                 FileType::Unknown => {}
                 // Like tree, only count a root once there is something in it,
                 // be it too much to list.
-                _ if !root.children.is_empty() || root.is_dir() && root.error.is_some() => {
+                _ if !root.children.is_empty()
+                    || root.omitted.dirs + root.omitted.files > 0
+                    || root.is_dir() && root.error.is_some() =>
+                {
                     totals.dirs += 1;
                 }
                 _ if root.is_dir() => {}
@@ -127,7 +191,13 @@ impl Totals {
             } else {
                 self.files += 1;
             }
+            self.add_omitted(child);
             self.add_children(child);
         }
+    }
+
+    fn add_omitted(&mut self, entry: &Entry) {
+        self.dirs += entry.omitted.dirs;
+        self.files += entry.omitted.files;
     }
 }

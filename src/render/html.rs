@@ -167,6 +167,9 @@ impl Renderer<'_> {
         if let Some(error) = &entry.error {
             line.extend_from_slice(format!("  [{error}]").as_bytes());
         }
+        if !entry.omitted.is_empty() {
+            line.extend_from_slice(format!("  [+{}]", entry.omitted).as_bytes());
+        }
         line.extend_from_slice(b"<br>\n");
         out.write_all(&line)
     }

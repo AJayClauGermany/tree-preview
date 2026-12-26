@@ -88,6 +88,9 @@ impl Renderer<'_> {
             let names = escape(summary.names.join(", ").as_bytes());
             write!(out, " lines=\"{}\" symbols=\"{names}\"", summary.lines)?;
         }
+        if !entry.omitted.is_empty() {
+            write!(out, " omitted=\"{}\"", entry.omitted)?;
+        }
         write!(out, ">")?;
         if let Some(error) = &entry.error {
             write!(out, "<error>{}</error>", escape(error.as_bytes()))?;
@@ -165,6 +168,9 @@ impl Renderer<'_> {
         }
         if let Some(doc) = &symbol.doc {
             write!(out, " doc=\"{}\"", escape(doc.as_bytes()))?;
+        }
+        if symbol.omitted > 0 {
+            write!(out, " omitted=\"{}\"", symbol.omitted)?;
         }
         write!(out, ">")?;
         if let Some(body) = &symbol.body {

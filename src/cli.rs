@@ -6,7 +6,9 @@
 //! arguments (`tree -LP 2 '*.rs'`).
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
+use crate::help;
 use crate::outline::{Kind, OutlineOptions};
 use crate::sys;
 
@@ -107,6 +109,8 @@ pub struct Options {
     pub info: bool,
     pub info_files: Vec<OsString>,
     pub condense: bool,
+    /// `--limit`, in lines.
+    pub limit: Option<usize>,
     pub output: Option<OsString>,
 
     // Per-entry metadata
@@ -164,7 +168,8 @@ impl Options {
 #[derive(Debug)]
 pub enum Command {
     Run(Box<Options>),
-    Help,
+    /// With the topics and options to explain, if any.
+    Help(Vec<String>),
     Version,
 }
 
@@ -172,12 +177,18 @@ pub enum Command {
 pub struct UsageError {
     pub message: String,
     pub show_usage: bool,
+    /// What to do instead.
+    pub hint: Option<String>,
 }
+
+/// Where to go from any mistake.
+const HELP_HINT: &str = "--help shows what there is, and --help all every option";
 
 fn error(message: impl Into<String>) -> UsageError {
     UsageError {
         message: message.into(),
         show_usage: false,
+        hint: None,
     }
 }
 
@@ -204,7 +215,7 @@ fn check_supported(option: &str) -> Result<(), UsageError> {
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageError> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     let mut o = Options::default();
     // `--opt-toggle` makes options undo themselves when repeated.
     let mut toggle = false;
@@ -212,11 +223,23 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
     while let Some(arg) = args.next() {
         let bytes = arg.as_encoded_bytes();
         if cfg!(windows) && bytes.eq_ignore_ascii_case(b"/?") {
-            return Ok(Command::Help);
+            return Ok(Command::Help(Vec::new()));
         }
         if bytes == b"--" {
             o.roots.extend(args);
             break;
+        } else if bytes == b"--help" {
+            let subjects = args.map(|arg| arg.to_string_lossy().into_owned());
+            return Ok(Command::Help(subjects.collect()));
+        } else if let Some(subject) = bytes.strip_prefix(b"--help=") {
+            let subject = String::from_utf8_lossy(subject).into_owned();
+            return Ok(Command::Help(vec![subject]));
+        } else if args.peek().is_some_and(|next| next == "--help")
+            && let Some(name) = arg.to_str()
+            && help::is_addition(name)
+        {
+            // Asking about an option by adding to what is already typed.
+            return Ok(Command::Help(vec![name.to_owned()]));
         } else if let Some(long) = bytes.strip_prefix(b"--") {
             match parse_long(long, &mut args, &mut o, &mut toggle)? {
                 Some(command) => return Ok(command),
@@ -231,7 +254,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, UsageE
         }
     }
 
-    if o.roots.is_empty() {
+    if let Some(outline) = &mut o.outline
+        && !outline.at.is_empty()
+    {
+        // The places say which files to look at, as do any further arguments.
+        // A directory is easily added out of habit.
+        o.roots.retain(|root| !Path::new(root).is_dir());
+        outline.at.append(&mut o.roots);
+    } else if o.roots.is_empty() {
         o.roots.push(".".into());
     }
     Ok(Command::Run(Box::new(o)))
@@ -348,6 +378,7 @@ fn parse_cluster(
                 return Err(UsageError {
                     message: format!("Invalid argument -`{c}'."),
                     show_usage: true,
+                    hint: Some(HELP_HINT.into()),
                 });
             }
         }
@@ -375,9 +406,14 @@ fn parse_long(
             .or_else(|| args.next())
             .ok_or_else(|| error(format!("Missing argument to --{name}")))
     };
-    let invalid = || UsageError {
-        message: format!("Invalid argument `--{name}'."),
-        show_usage: true,
+    let invalid = || {
+        let hint = help::suggest(&name);
+        UsageError {
+            message: format!("Invalid argument `--{name}'."),
+            // The way out should not get lost in a list of everything.
+            show_usage: hint.is_none(),
+            hint: hint.or_else(|| Some(HELP_HINT.into())),
+        }
     };
 
     let toggling = *toggle;
@@ -385,7 +421,6 @@ fn parse_long(
 
     check_available(&format!("--{name}"))?;
     match name.as_str() {
-        "help" => return Ok(Some(Command::Help)),
         "version" => return Ok(Some(Command::Version)),
 
         "gitignore" => on(&mut o.gitignore),
@@ -417,6 +452,18 @@ fn parse_long(
             o.info_files.push(value()?);
         }
         "condense" => on(&mut o.condense),
+        "limit" => {
+            let limit = value()?;
+            let number: Option<usize> = limit.to_str().and_then(|limit| limit.parse().ok());
+            let number = number.ok_or_else(|| {
+                error(format!(
+                    "Invalid --limit `{}', must be a number of lines.",
+                    limit.display()
+                ))
+            })?;
+            // Many programs take 0 to mean that there is none.
+            o.limit = Some(number).filter(|&number| number > 0);
+        }
         "compress" => {
             let level = value()?;
             let number: i32 = level
@@ -553,6 +600,14 @@ fn parse_long(
                 return Err(error("Invalid --refs, must be a name."));
             }
         }
+        "grep" => {
+            let pattern = value()?.to_string_lossy().into_owned();
+            o.outline.get_or_insert_default().grep = Some(pattern);
+        }
+        "at" => {
+            let place = value()?;
+            o.outline.get_or_insert_default().at.push(place);
+        }
         "ast" => {
             let pattern = value()?.to_string_lossy().into_owned();
             o.outline.get_or_insert_default().ast = Some(pattern);
@@ -567,155 +622,6 @@ fn parse_long(
     }
     Ok(None)
 }
-
-pub const USAGE: &str = "\
-usage: tree-preview [-acdfghilnpqrstuvxACDFJNQSUX] [-L level] [-P pattern]
-	[-I pattern] [-o filename] [-H [-]baseHREF] [-T title] [--gitignore]
-	[--gitfile[=]file] [--ignore-case] [--matchdirs] [--metafirst] [--prune]
-	[--info] [--infofile[=]file] [--noreport] [--charset[=]X] [--filelimit[=]#]
-	[--condense] [--compress[=]#] [--si] [--du] [--timefmt[=]format]
-	[--inodes] [--device] [--sort[=]name] [--dirsfirst] [--filesfirst]
-	[--fromfile] [--fromtabfile] [--fflinks] [--nolinks] [--hintro[=]file]
-	[--houtro[=]file] [--hyperlink] [--scheme[=]X] [--authority[=]host]
-	[--opt-toggle] [--outline] [--summary] [--symbol[=]regex] [--refs[=]names]
-	[--signature[=]regex] [--ast[=]pattern] [--kind[=]list] [--lang[=]list]
-	[--body] [--doc] [--detail] [--depth[=]#] [--flat] [--no-lines]
-	[--version] [--help] [--] [directory|file ...]
-";
-
-pub const HELP: &str = "\
-  ------- Looking inside files -------
-  Get to know a project:       tree-preview --gitignore --summary
-  List what a file defines:    tree-preview --outline src/main.rs
-  Read a definition:           tree-preview --symbol '^Server.run$' --body src
-  Find where it is used:       tree-preview --refs run src
-  Find calls of a shape:       tree-preview --ast '$X.run($$$)' src
-  Find subclasses:             tree-preview --kind class --signature '\\bBase\\b' src
-  Find implementations:        tree-preview --kind impl --signature 'Read for' src
-  List the fields of a type:   tree-preview --kind field --symbol '^Server\\.' src
-  Leave out files:             add -I '*_test.go|tests|src/old.rs'
-  One line per result:         add --flat
-  ------- Outline options (not in tree; any of them turns the outline on) -------
-  --outline     Descend into files: list signatures and headings as branches.
-                Arguments may then be files as well as directories.
-  --summary     Describe each file in one line: its length, what it defines and
-                the first sentence of its documentation.
-  --symbol RE   Only definitions whose name matches the regular expression,
-                along with everything inside them. The name may be qualified by
-                the enclosing type, as in 'Type.method' or 'Type::method'.
-                Finds definitions, not uses. Respects --ignore-case.
-                Definitions made by macros are not seen.
-  --refs X,Y    Every use of these exact names in code, whether defined, imported,
-                called or mentioned, but not in comments and strings. Shows the
-                line, below the symbol that contains it. Goes by name only, so
-                different things that share a name are not told apart.
-  --signature RE
-                Only definitions whose signature matches, as printed. This
-                covers base classes, parameters and types.
-  --kind X,Y    Only symbols of these kinds, with their parents for context:
-                function (includes methods), method, class, struct, union, enum,
-                interface, trait, impl, module, type, const, var, macro,
-                heading, block, key, rule, and the --detail kinds field,
-                variant, import.
-  --ast PAT     Structural search with an ast-grep pattern, which must be
-                complete code: $X stands for any one node, $$$ for any number.
-                'foo($$$)' finds calls of foo but not of x.foo; for that use
-                '$X.foo($$$)', or --refs to find both.
-  --lang X,Y    Only files in these languages: bash, c, cpp, csharp, css, dart,
-                elixir, go, haskell, hcl, html, java, javascript, json, kotlin,
-                lua, markdown, nix, php, python, ruby, rust, scala, solidity,
-                swift, typescript, yaml, zig.
-  --body        Print the source code of what was found, with line numbers.
-  --doc         Add the first sentence of the documentation.
-  --detail      Also list fields, enum variants, imports and nested keys.
-  --depth #     Descend only # levels of symbols deep. For directories, see -L.
-  --flat        Print `path:first-last: signature' lines instead of a tree, and
-                only what matches by itself, not also what is inside it.
-  --no-lines    Do not print the [first-last] line numbers.
-
-  --symbol, --refs, --signature, --kind and --ast narrow each other down. Files
-  without a match are left out, and the exit status is 1 if there is none.
-  ------- Listing options -------
-  -a            All files are listed.
-  -d            List directories only.
-  -l            Follow symbolic links like directories.
-  -f            Print the full path prefix for each file.
-  -x            Stay on current filesystem only.
-  -L level      Descend only level directories deep.
-  -P pattern    List only those files that match the pattern given.
-  -I pattern    Do not list files that match the given pattern.
-  --gitignore   Filter by using .gitignore files, including those of the
-                directories above, up to the root of the repository.
-  --gitfile X   Explicitly read gitignore file (implies --gitignore).
-  --ignore-case Ignore case when pattern matching.
-  --matchdirs   Include directory names in -P pattern matching.
-  --metafirst   Print meta-data at the beginning of each line.
-  --prune       Prune empty directories from the output.
-  --info        Print information about files found in .info files.
-  --infofile X  Explicitly read info file (implies --info).
-  --noreport    Turn off file/directory count at end of tree listing.
-  --charset X   Use charset X for indentation line output.
-  --filelimit # Do not descend dirs with more than # files in them.
-  --condense    Print directories that only contain another one on one line.
-  --fromfile    Read paths from files (.=stdin) instead of the filesystem.
-  --fromtabfile Read trees from tab indented files (.=stdin).
-  --fflinks     Process link information when using --fromfile.
-  --opt-toggle  Let options that are given twice cancel out.
-  -o filename   Output to file instead of stdout.
-  ------- File options -------
-  -q            Print non-printable characters as '?'.
-  -N            Print non-printable characters as is.
-  -Q            Quote filenames with double quotes.
-  -p            Print the protections for each file.
-  -u            Displays file owner or UID number.
-  -g            Displays file group owner or GID number.
-  -s            Print the size in bytes of each file.
-  -h            Print the size in a more human readable way.
-  --si          Like -h, but use in SI units (powers of 1000).
-  --du          Compute size of directories by their contents.
-  -D            Print the date of last modification or (-c) status change.
-  --timefmt X   Print and format time according to the strftime format X.
-  -F            Appends '/', '=', '*', '@' or '|' as per ls -F.
-  --inodes      Print inode number of each file.
-  --device      Print device ID number to which each file belongs.
-  ------- Sorting options -------
-  -v            Sort files alphanumerically by version.
-  -t            Sort files by last modification time.
-  -c            Sort files by last status change time.
-  -U            Leave files unsorted.
-  -r            Reverse the order of the sort.
-  --dirsfirst   List directories before files (-U disables).
-  --filesfirst  List files before directories (-U disables).
-  --sort X      Select sort: name,version,size,mtime,ctime,none.
-  ------- Graphics and format options -------
-  -i            Don't print indentation lines. Makes -J and -X compact.
-  --compress #  Compress indentation lines: 1 (normal) to 3 (one column), or
-                -1 to -3 to also leave out the space after them.
-  -A            Print ANSI lines graphic indentation lines.
-  -S            Print with CP437 (console) graphics indentation lines.
-  -n            Turn colorization off always (-C overrides).
-  -C            Turn colorization on always.
-  -X            Prints out an XML representation of the tree.
-  -J            Prints out an JSON representation of the tree.
-  -H baseHREF   Prints out HTML format with baseHREF as top directory. With a
-                leading `-', links leave out the first directory name.
-  -T string     Replace the default HTML title and H1 header with string.
-  --nolinks     Turn off hyperlinks in HTML output.
-  --hintro X    Use file X as the HTML intro.
-  --houtro X    Use file X as the HTML outro.
-  --hyperlink   Turn file names into terminal hyperlinks (OSC 8).
-  --scheme X    Set the scheme of those hyperlinks, file:// by default.
-  --authority X Set their host name, or none if it is `.'.
-  ------- Miscellaneous options -------
-  --version     Print version and exit.
-  --help        Print usage and this help message and exit.
-  --            Options processing terminator.
-  /F, /A        On Windows: list directories as its own tree command does, with
-                /F including files and with /A using ASCII lines.
-
-  Exit status: 0 if all went well, 1 for a mistake in the options or a search
-  without matches, 2 if some file or directory could not be read.
-";
 
 #[cfg(test)]
 mod tests {
@@ -805,12 +711,21 @@ mod tests {
     }
 
     #[test]
-    fn help_mentions_every_kind_and_language() {
-        for name in Kind::names()
-            .into_iter()
-            .chain(crate::outline::lang_names())
-        {
-            assert!(HELP.contains(name), "{name} missing from --help");
-        }
+    fn help_may_be_about_something() {
+        let subjects = |args: &[&str]| match parse(args.iter().map(OsString::from)) {
+            Ok(Command::Help(subjects)) => subjects,
+            other => panic!("{other:?}"),
+        };
+        assert!(subjects(&["-a", "--help"]).is_empty());
+        assert_eq!(subjects(&["--help", "-L", "search"]), ["-L", "search"]);
+        assert_eq!(subjects(&["src", "--refs", "--help"]), ["--refs"]);
+        assert_eq!(run(&["-P", "--help"]).include, ["--help"]);
+    }
+
+    #[test]
+    fn places_replace_the_directory() {
+        let o = run(&["--at", "a.rs:1", "b.rs:2"]);
+        assert!(o.roots.is_empty());
+        assert_eq!(o.outline.unwrap().at, ["a.rs:1", "b.rs:2"]);
     }
 }
