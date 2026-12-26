@@ -192,7 +192,7 @@ fn html_symbols(
             &glyphs.middle
         })?;
         let (start, end) = symbol.lines;
-        let signature = escape(symbol.signature.as_bytes());
+        let signature = escape(symbol.title().as_bytes());
         writeln!(
             out,
             "<span class=\"SYMBOL\">{signature}  [{start}-{end}]</span><br>"

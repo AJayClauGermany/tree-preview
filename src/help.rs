@@ -18,7 +18,7 @@ usage: tree-preview [-acdfghilnpqrstuvxACDFJNQSUX] [-L level] [-P pattern]
 	[--opt-toggle] [--limit[=]#] [--outline] [--summary] [--symbol[=]regex]
 	[--refs[=]names] [--grep[=]regex] [--at[=]file:line] [--ast[=]pattern]
 	[--signature[=]regex] [--kind[=]list] [--lang[=]list] [--body] [--doc]
-	[--detail] [--depth[=]#] [--flat] [--no-lines] [--version]
+	[--docs] [--detail] [--depth[=]#] [--flat] [--no-lines] [--version]
 	[--help [topic|option]] [--] [directory|file ...]
 ";
 
@@ -40,6 +40,7 @@ Get to know a project:
 Search. Results are shown inside of the function or type that they are in:
   tree-preview --symbol '^run$' src      where something is defined
   tree-preview --symbol '^run$' --body   ... and its source code
+  tree-preview --symbol '^run$' --docs   ... or all of its documentation
   tree-preview --refs run src            where it is used
   tree-preview --grep 'not found' src    any text, also in comments and strings
   tree-preview --at src/main.rs:42       what a line is part of
@@ -67,6 +68,7 @@ From broad to narrow, so that you only read what matters:
   tree-preview --summary -L 1 src                  what each directory is for
   tree-preview --outline src/main.rs               signatures with [first-last] lines
   tree-preview --symbol '^Type.method$' --body src the source of one definition
+  tree-preview --symbol '^Type.method$' --docs src ... or all of its documentation
 
 Search. Each result comes with the function or type that contains it:
 
@@ -364,8 +366,9 @@ not of x.foo; for that use '$X.foo($$$)', or --refs to find both.",
         " RE",
         "\
 Only definitions whose signature matches, as printed. This covers base classes,
-parameters and types.",
+parameters, types and decorators.",
         &[
+            ("--signature '@property' src", "what has this decorator"),
             ("--kind class --signature '\\bBase\\b' src", "subclasses"),
             (
                 "--kind impl --signature 'Read for' src",
@@ -457,15 +460,36 @@ Print the source code of what was found, with line numbers.",
         "--doc",
         "",
         "\
-Add the first sentence of the documentation.",
+Add the first sentence of the documentation, as in `fn len()  [3]  # Its length.'",
         &[("--outline --doc src/lib.rs", "what each function is for")],
+    ),
+    Entry(
+        Group::Outline,
+        "--docs",
+        "",
+        "\
+Print all of the documentation: doc comments such as /// and /** */, docstrings,
+or else the comment right above a definition. With --summary, that of each file.",
+        &[
+            (
+                "--symbol '^Cache$' --docs src",
+                "about a type and its methods",
+            ),
+            (
+                "--symbol '^Cache$' --docs --flat src",
+                "only about the type itself",
+            ),
+            ("--outline --docs src/lib.rs", "everything about one file"),
+            ("--summary --docs src/lib.rs", "only about the file itself"),
+        ],
     ),
     Entry(
         Group::Outline,
         "--detail",
         "",
         "\
-Also list fields, enum variants, imports and nested keys.",
+Also list fields, enum variants, imports and nested keys, and Rust attributes that
+are mostly for the compiler, such as #[inline] and #[allow].",
         &[("--symbol '^Config$' --detail src", "a type with its fields")],
     ),
     Entry(
@@ -1219,7 +1243,7 @@ const OTHER_NAMES: &[(&[&str], &str)] = &[
         "--limit",
     ),
     (&["source", "code", "show", "print"], "--body"),
-    (&["docs", "description"], "--doc"),
+    (&["documentation", "description", "docstring"], "--docs"),
     (&["language", "languages"], "--lang"),
     (&["kinds"], "--kind"),
     (&["signatures", "structure", "toc"], "--outline"),

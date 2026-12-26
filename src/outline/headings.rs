@@ -46,8 +46,10 @@ fn nest(
         let mut symbol = Symbol {
             kind: Kind::Heading,
             name: h.text,
+            decorators: Vec::new(),
             signature: signature.trim_end().to_owned(),
             lines: (h.line, h.line),
+            first_line: h.line,
             children: Vec::new(),
             context: false,
             doc: None,

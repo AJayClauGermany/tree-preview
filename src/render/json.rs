@@ -174,6 +174,11 @@ impl Renderer<'_> {
             symbol.lines.0,
             symbol.lines.1,
         )?;
+        if !symbol.decorators.is_empty() {
+            let decorators = symbol.decorators.iter().map(|d| string(d.as_bytes()));
+            let decorators: Vec<_> = decorators.collect();
+            write!(out, ",\"decorators\":[{}]", decorators.join(","))?;
+        }
         if symbol.context {
             write!(out, ",\"context\":true")?;
         }

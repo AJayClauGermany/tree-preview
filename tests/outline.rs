@@ -86,9 +86,9 @@ fn kinds_keep_their_parents_and_drop_other_files() {
 |   |   `-- Serve(w Writer, r *Request) error
 |   `-- func (s *Server) Run(ctx Context) (err error)
 `-- sample.py
-    `-- class Client(Base, metaclass=Meta)
+    `-- @decorated(option=1) class Client(Base, metaclass=Meta)
         |-- def __init__(self, url: str, *, verify: bool = True) -> None
-        |-- def name(self) -> str
+        |-- @property def name(self) -> str
         `-- async def fetch(self, path: str, params: dict[str, Any] | None = None) -> bytes
 
 1 directory, 2 files, 5 symbols",
@@ -102,7 +102,7 @@ fn symbols_bring_their_contents() {
         "
 .
 `-- sample.rs
-    |-- pub struct Cache<K, V> where K: Eq  [9-16]
+    |-- #[derive(Debug)] pub struct Cache<K, V> where K: Eq  [9-16]
     `-- impl<K: Eq, V> Cache<K, V>  [33-47]
         |-- pub fn new() -> Self  [34-38]
         `-- pub async fn fetch(&self, key: K, retries: u32) -> Result<V, String>  [40-46]
@@ -295,10 +295,10 @@ fn flat_output_has_a_symbol_per_line() {
             "py,ts,rb",
         ],
         "
-sample.py:17-38: class Client(Base, metaclass=Meta)
+sample.py:17-38: @decorated(option=1) class Client(Base, metaclass=Meta)
 sample.py:37-38: class Config  [in Client]
 sample.rb:10-38: class Runner < Base  [in Acme]
-sample.ts:20-35: export class Service<T> extends Base implements IService",
+sample.ts:20-35: @Component({ selector: \"app\" }) export class Service<T> extends Base implements IService",
     );
     check(
         &["--flat", "--symbol", "^Server$"],
@@ -672,4 +672,178 @@ fn ignored_files_are_pointed_out() {
     );
     // The plain listing is that of tree.
     assert!(!run_in(dir.path(), &[]).1.contains("hint"));
+}
+
+#[test]
+fn decorators_are_part_of_what_they_decorate() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "\
+/// Keeps things.
+#[derive(Debug)]
+#[cfg(any(
+    unix, // most
+    windows,
+))]
+#[allow(dead_code)]
+pub struct A {
+    #[serde(default)]
+    a: u8,
+}
+";
+    std::fs::write(dir.path().join("a.rs"), source).unwrap();
+    let source = "\
+@app.route(\"/x\",
+           methods=[\"GET\"])
+@login
+def index(): return app
+
+class A:
+    @property
+    def size(self): pass
+";
+    std::fs::write(dir.path().join("a.py"), source).unwrap();
+    let source = "\
+class A {
+  @override
+  void m() {}
+  @Key(name: 'b')
+  final int b = 1;
+}
+";
+    std::fs::write(dir.path().join("a.dart"), source).unwrap();
+
+    let shows = |args: &[&str], expected: &str| {
+        let (code, text) = run_in(dir.path(), &[args, &["--flat"]].concat());
+        assert_eq!(text.trim_end(), expected.trim(), "{args:?}");
+        assert_eq!(code, 0);
+    };
+    shows(
+        &["--outline"],
+        "
+a.dart:1-6: class A
+a.dart:3: @override void m()  [in A]
+a.py:4: @app.route(\"/x\", methods=[\"GET\"]) @login def index()
+a.py:6-8: class A
+a.py:8: @property def size(self)  [in A]
+a.rs:8-11: #[derive(Debug)] #[cfg(any(unix, windows))] pub struct A",
+    );
+    // With what is only for the compiler.
+    shows(
+        &["--symbol", "^A$", "--detail", "a.rs"],
+        "a.rs:8-11: #[derive(Debug)] #[cfg(any(unix, windows))] #[allow(dead_code)] pub struct A",
+    );
+    // Searches may be about either, or both.
+    for signature in ["@property", "^def size", "@property def"] {
+        shows(
+            &["--signature", signature],
+            "a.py:8: @property def size(self)  [in A]",
+        );
+    }
+    // Lines and names on a decorator belong to what comes after it.
+    let index = "a.py:4: @app.route(\"/x\", methods=[\"GET\"]) @login def index()";
+    for args in [
+        &["--at", "a.py:2"][..],
+        &["--refs", "login"],
+        &["--grep", "@login"],
+    ] {
+        shows(args, index);
+    }
+    shows(
+        &["--refs", "serde"],
+        "a.rs:10: #[serde(default)] a: u8  [in A]",
+    );
+
+    let (_, json) = run_in(dir.path(), &["--signature", "derive", "-J"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let symbol = &json[0]["contents"][0]["contents"][0];
+    assert_eq!(symbol["signature"], "pub struct A");
+    assert_eq!(symbol["decorators"][0], "#[derive(Debug)]");
+}
+
+/// `--doc` has the first sentence, `--docs` everything.
+#[test]
+fn documentation_is_told_apart_from_other_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = |name: &str, source: &str| {
+        std::fs::write(dir.path().join(name), source).unwrap();
+        let args = ["--flat", "--no-lines", "--outline", name];
+        ["--doc", "--docs"].map(|option| {
+            let (code, text) = run_in(dir.path(), &[&args[..], &[option]].concat());
+            assert_eq!(code, 0, "{text}");
+            text.replace(&format!("{name}: "), "")
+        })
+    };
+    let rust = "\
+// TODO: split
+/// Adds.  It
+/// really does.
+///
+/// ```
+///     indented
+/// ```
+#[inline]
+// SAFETY: none needed
+fn add() {}
+// TODO: write
+fn todo() {}
+// Ordinary.
+fn plain() {}
+int y; /* trailing */
+fn after() {}
+";
+    let [short, long] = docs("a.rs", rust);
+    let rest = "fn todo()\nfn plain()  # Ordinary.\nfn after()\n";
+    assert_eq!(short, format!("fn add()  # Adds.\n{rest}"));
+    let text = "    Adds.  It\n    really does.\n\n    ```\n        indented\n    ```\n";
+    assert_eq!(long, format!("fn add()\n{text}{rest}"));
+
+    for (name, source, expected) in [
+        (
+            "a.ts",
+            "/**\n * Gets.\n *\n * @param x it\n *   more\n */\n// eslint-disable-next-line\nfunction f(x) {}\n",
+            "function f(x)\n    Gets.\n\n    @param x it\n      more\n",
+        ),
+        (
+            "a.go",
+            "package a\n\n// F runs.\n//\n//\tcode()\n//\n//go:noinline\nfunc F() {}\n",
+            "func F()\n    F runs.\n\n    \tcode()\n",
+        ),
+        (
+            "a.py",
+            "def f():\n    \"\"\"Runs.\n\n    Args:\n        x: it\n    \"\"\"\n",
+            "def f()\n    Runs.\n\n    Args:\n        x: it\n",
+        ),
+        (
+            "a.ex",
+            "@doc \"\"\"\nRuns.\n\n    iex> f()\n\"\"\"\n@spec f() ::\n  atom\ndef f(), do: 1\ndef g(), do: 1\n",
+            "def f()\n    Runs.\n\n        iex> f()\ndef g()\n",
+        ),
+        (
+            "a.hs",
+            "{-| Runs.\n\n    More.\n-}\nf :: Int\nf = 1\n",
+            "f :: Int\n    Runs.\n\n    More.\n",
+        ),
+        (
+            "a.cs",
+            "/// <summary>\n/// Runs.\n/// </summary>\n/// <returns>x</returns>\n[Pure]\nclass F {}\n",
+            "[Pure] class F\n    Runs.\n    <returns>x</returns>\n",
+        ),
+    ] {
+        assert_eq!(docs(name, source)[1], expected, "{name}");
+    }
+}
+
+#[test]
+fn documentation_fits_into_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = "//! Line.\n".repeat(50);
+    for name in ["a", "b", "c"] {
+        source += &format!("{}fn {name}() {{}}\n", "/// Text.\n".repeat(20));
+    }
+    std::fs::write(dir.path().join("a.rs"), source).unwrap();
+    for limit in [1, 2, 3, 5, 10, 30, 60, 200] {
+        let args = ["--outline", "--docs", "--noreport", "a.rs", "--limit"];
+        let (_, text) = run_in(dir.path(), &[&args[..], &[&limit.to_string()]].concat());
+        assert!(text.lines().count() <= limit, "{limit}: {text}");
+    }
 }

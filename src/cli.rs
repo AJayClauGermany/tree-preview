@@ -541,6 +541,7 @@ fn parse_long(
         "detail" => o.outline.get_or_insert_default().detail = true,
         "no-lines" => o.outline.get_or_insert_default().hide_lines = true,
         "doc" => o.outline.get_or_insert_default().doc = true,
+        "docs" => o.outline.get_or_insert_default().docs = true,
         "body" => o.outline.get_or_insert_default().body = true,
         "summary" => o.outline.get_or_insert_default().summary = true,
         "flat" => o.outline.get_or_insert_default().flat = true,

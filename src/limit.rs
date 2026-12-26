@@ -20,6 +20,12 @@ pub fn fit(roots: &mut Vec<Entry>, limit: usize) -> Omitted {
         }
     }
     left -= roots.len();
+    // Do not let what is said about them take up everything.
+    let share = left / 2 / roots.len().max(1);
+    for root in roots.iter_mut() {
+        cut_doc(&mut root.doc, share);
+        left -= doc_cost(root.doc.as_ref());
+    }
 
     let mut level: Vec<Group> = roots.iter_mut().map(Group::Entry).collect();
     while !level.is_empty() {
@@ -112,11 +118,41 @@ impl<'t> Group<'t> {
 }
 
 fn entry_cost(entry: &Entry) -> usize {
-    1 + entry.info.len()
+    1 + entry.info.len() + doc_cost(entry.doc.as_ref())
 }
 
 fn symbol_cost(symbol: &Symbol) -> usize {
-    1 + symbol.body.as_ref().map_or(0, Vec::len)
+    1 + doc_cost(symbol.doc.as_ref()) + symbol.body.as_ref().map_or(0, Vec::len)
+}
+
+/// How many lines documentation takes up. Without a line break, it is part of
+/// the line of what it is about.
+fn doc_cost(doc: Option<&String>) -> usize {
+    let doc = doc.filter(|doc| doc.contains('\n'));
+    doc.map_or(0, |doc| doc.lines().count())
+}
+
+/// Shortens documentation to `room` lines.
+fn cut_doc(doc: &mut Option<String>, room: usize) {
+    if doc_cost(doc.as_ref()) <= room {
+        return;
+    }
+    if let Some(text) = doc {
+        let kept = room.saturating_sub(1).max(1);
+        let mut lines: Vec<&str> = text.lines().take(kept).collect();
+        if room > 1 {
+            lines.push("...");
+        }
+        *text = lines.join("\n");
+    }
+}
+
+/// Shortens what is printed below a symbol to `room` lines.
+fn cut_text(symbol: &mut Symbol, room: usize) {
+    cut_doc(&mut symbol.doc, room);
+    if let Some(body) = &mut symbol.body {
+        body.truncate(room.saturating_sub(doc_cost(symbol.doc.as_ref())));
+    }
 }
 
 fn how_many_fit(costs: impl Iterator<Item = usize>, left: &mut usize) -> usize {
@@ -133,12 +169,11 @@ fn how_many_fit(costs: impl Iterator<Item = usize>, left: &mut usize) -> usize {
 /// Returns how many symbols are gone.
 fn shorten_symbols(symbols: &mut Vec<Symbol>, left: &mut usize) -> usize {
     let mut kept = how_many_fit(symbols.iter().map(symbol_cost), left);
-    // Better the start of the source code than nothing.
+    // Better the start of the text than nothing.
     if *left > 1
         && let Some(symbol) = symbols.get_mut(kept)
-        && let Some(body) = &mut symbol.body
     {
-        body.truncate(*left - 1);
+        cut_text(symbol, *left - 1);
         *left = 0;
         kept += 1;
     }
@@ -213,9 +248,7 @@ fn cut_off_symbols(symbols: &mut Vec<Symbol>, left: &mut usize) -> usize {
         let is_out = *left == 0;
         if !symbol.context {
             omitted += usize::from(is_out);
-            if let Some(body) = &mut symbol.body {
-                body.truncate(left.saturating_sub(1));
-            }
+            cut_text(symbol, left.saturating_sub(1));
             *left = left.saturating_sub(symbol_cost(symbol));
         }
         omitted += cut_off_symbols(&mut symbol.children, left);

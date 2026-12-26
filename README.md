@@ -47,12 +47,14 @@ alias tree=tree-preview
 | see what each directory is for | `tree-preview --summary -L 1` |
 | list what a file defines | `tree-preview --outline src/main.rs` |
 | read one definition | `tree-preview --symbol '^Server.run$' --body src` |
+| read its documentation | `tree-preview --symbol '^Server.run$' --docs src` |
 | find where something is used | `tree-preview --refs run src` |
 | find any text, also in comments and strings | `tree-preview --grep 'not found' src` |
 | see what a line is part of | `tree-preview --at src/main.rs:42` |
 | find calls of a certain shape | `tree-preview --ast '$X.run($$$)' src` |
 | find subclasses | `tree-preview --kind class --signature '\bBase\b' src` |
 | list the fields of a type | `tree-preview --kind field --symbol '^Server\.' src` |
+| find what has a decorator | `tree-preview --signature '@property' src` |
 | find implementations | `tree-preview --kind impl --signature 'Read for' src` |
 
 Uses are shown inside of whatever contains them, so that the question "which
@@ -99,13 +101,14 @@ directories.
 | `--refs NAME,NAME` | Every use of these names in code, but not in comments or strings |
 | `--grep REGEX` | Every matching line, in any kind of text file |
 | `--at FILE:LINE` | What this line is part of; `-` reads places from standard input |
-| `--signature REGEX` | Only definitions with a matching signature: base classes, parameters, types |
+| `--signature REGEX` | Only definitions with a matching signature: base classes, parameters, types, decorators |
 | `--kind function,struct` | Only these kinds of symbols |
 | `--ast PATTERN` | Structural search with an [ast-grep pattern](https://ast-grep.github.io/guide/pattern-syntax.html) |
 | `--lang rust,ts` | Only files in these languages |
 | `--body` | Print the source code of what was found |
 | `--doc` | Add the first sentence of the documentation |
-| `--detail` | Also list fields, enum variants, imports and nested keys |
+| `--docs` | Print all of the documentation: doc comments, docstrings, or else the comment above a definition |
+| `--detail` | Also list fields, enum variants, imports and nested keys, and Rust attributes for the compiler such as `#[inline]` |
 | `--depth N` | Limit how deep symbols nest |
 | `--flat` | Print `path:first-last: signature` lines instead of a tree |
 | `--no-lines` | Leave out the line numbers |
@@ -115,6 +118,15 @@ a search: files without a match are left out, and the exit status is 1 if nothin
 found. A `hint:` on standard error then says what else to try, such as a similar name
 that does exist. They combine with each other and with all of the regular `tree` options, including `-J`
 for JSON.
+
+`--docs` prefers comments that are meant as documentation, such as `///` in Rust or
+`/** */` in Java, over ordinary ones, which it only shows if there is nothing else.
+Notes such as `TODO` and instructions to linters do not count. Python docstrings and
+the `@doc` of Elixir work as well.
+
+Decorators, attributes and annotations are printed in front of the signature. In Rust,
+those that are mostly for the compiler, such as `#[inline]`, need `--detail`. In JSON
+they are apart, as `decorators`, except where a language counts them as modifiers.
 
 `--refs` goes by name. It does not know types, so that different things of the same
 name are not told apart.

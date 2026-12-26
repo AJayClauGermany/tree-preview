@@ -91,7 +91,8 @@ fn bash<'t>(node: &Node<'t>) -> Step<'t> {
             .until(node.field("value"))
             .step(),
         "declaration_command" => {
-            let is_const = node.child(0).is_some_and(|c| c.kind() == "readonly")
+            let mut parts = node.children().filter(|c| c.kind() != "annotation");
+            let is_const = parts.next().is_some_and(|c| c.kind() == "readonly")
                 || child_text(node, &["word"]).starts_with("-r");
             let kind = if is_const { Kind::Const } else { Kind::Var };
             let names = || {
@@ -223,8 +224,9 @@ fn dart<'t>(node: &Node<'t>, owner: Option<Kind>) -> Step<'t> {
             // The name is in one of many kinds of signatures, or else this
             // declares a field.
             let signature = node
-                .dfs()
-                .take(6)
+                .children()
+                .filter(|c| c.kind() != "annotation")
+                .flat_map(|c| c.dfs().take(5).collect::<Vec<_>>())
                 .find(|n| n.kind().ends_with("_signature") && n.kind() != "method_signature");
             if let Some(signature) = signature {
                 let name = if signature.kind().contains("constructor") {

@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use ast_grep_core::Pattern;
 use ast_grep_core::tree_sitter::StrDoc;
 use ast_grep_language::{Language, LanguageExt, SupportLang};
+use docs::Part;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 
@@ -201,6 +202,9 @@ impl Kind {
 pub struct Symbol {
     pub kind: Kind,
     pub name: String,
+    /// What is in front of the definition, such as `@property` or
+    /// `#[derive(Debug)]`.
+    pub decorators: Vec<String>,
     /// The definition without its body, on one line.
     pub signature: String,
     /// First and last line, counted from 1.
@@ -208,7 +212,10 @@ pub struct Symbol {
     pub children: Vec<Symbol>,
     /// Only listed for what is inside it; not itself what was asked for.
     pub context: bool,
-    /// The first sentence of the documentation, with `--doc`.
+    /// Where the decorators start.
+    first_line: usize,
+    /// The documentation: its first sentence with `--doc`, or all of its lines
+    /// with `--docs`.
     pub doc: Option<String>,
     /// The source code, line by line, with `--body`.
     pub body: Option<Vec<String>>,
@@ -227,6 +234,16 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    /// The signature, along with the decorators in front of it.
+    pub fn title(&self) -> String {
+        let mut title = String::new();
+        for decorator in &self.decorators {
+            title += decorator;
+            title.push(' ');
+        }
+        title + &self.signature
+    }
+
     /// The name, below that of the type it belongs to if known.
     pub fn full_name(&self) -> String {
         match &self.owner {
@@ -272,6 +289,8 @@ pub struct OutlineOptions {
     pub depth: Option<usize>,
     pub hide_lines: bool,
     pub doc: bool,
+    /// `--docs`: like `doc`, but all of it.
+    pub docs: bool,
     pub body: bool,
     pub summary: bool,
     pub flat: bool,
@@ -419,7 +438,7 @@ impl<'o> Outliner<'o> {
                 collect_closed_dirs(root, &mut dirs);
             }
             dirs.into_par_iter()
-                .for_each(|dir| dir.doc = docs::of_dir(&dir.path));
+                .for_each(|dir| dir.doc = docs::of_dir(&dir.path, self.part()));
         }
         if self.opts.is_search() || !self.opts.langs.is_empty() {
             for root in roots.iter_mut() {
@@ -456,9 +475,20 @@ impl<'o> Outliner<'o> {
         let places = self.opts.places.get(&entry.path);
         let mut symbols = self.outline(lang, &source, places, &mut outcome);
         if let Some(lang) = lang
-            && (self.opts.doc || self.opts.summary)
+            && (self.opts.doc || self.opts.docs || self.opts.summary)
         {
-            entry.doc = docs::of_file(lang, &source);
+            // Those who search for something did not ask for all about the file.
+            let part = if self.opts.is_search() {
+                Part::Sentence
+            } else {
+                self.part()
+            };
+            entry.doc = docs::of_file(lang, &source, part);
+            // The first comment may be about the first definition instead.
+            let is_repeated = symbols.first().is_some_and(|s| s.doc == entry.doc);
+            if part == Part::All && !self.opts.summary && is_repeated {
+                entry.doc = None;
+            }
         }
         if self.opts.summary {
             entry.summary = Some(Summary {
@@ -469,6 +499,15 @@ impl<'o> Outliner<'o> {
         }
         entry.symbols = symbols;
         outcome
+    }
+
+    /// How much documentation was asked for.
+    fn part(&self) -> Part {
+        if self.opts.docs {
+            Part::All
+        } else {
+            Part::Sentence
+        }
     }
 
     /// Reads a file along with its language, unless it is not to be looked into.
@@ -584,7 +623,7 @@ impl<'o> Outliner<'o> {
             symbols = if is_markup(lang) {
                 headings::extract(lang, &root, source)
             } else {
-                code::extract(lang, &root, source)
+                code::extract(lang, &root, source, self.opts.detail)
             };
             if let Some(patterns) = self.ast.as_ref().and_then(|ast| ast.get(&lang)) {
                 search::add_matches(&mut symbols, &root, patterns, source);
@@ -604,7 +643,7 @@ impl<'o> Outliner<'o> {
         if let Some(depth) = self.opts.depth {
             truncate(&mut symbols, depth);
         }
-        if self.opts.doc || self.opts.body {
+        if self.opts.doc || self.opts.docs || self.opts.body {
             let lines: Vec<&str> = source.lines().collect();
             self.annotate(&mut symbols, lang, &lines);
         }
@@ -631,6 +670,7 @@ impl<'o> Outliner<'o> {
     fn is_named(&self, symbol: &Symbol, parent: Option<&str>) -> bool {
         if let Some(re) = &self.signature
             && !re.is_match(&symbol.signature)
+            && (symbol.decorators.is_empty() || !re.is_match(&symbol.title()))
         {
             return false;
         }
@@ -687,10 +727,21 @@ impl<'o> Outliner<'o> {
     fn annotate(&self, symbols: &mut [Symbol], lang: Option<SupportLang>, lines: &[&str]) {
         for symbol in symbols {
             if let Some(lang) = lang
-                && self.opts.doc
+                && (self.opts.doc || self.opts.docs)
                 && symbol.kind != Kind::Match
             {
-                symbol.doc = docs::of_symbol(lang, lines, symbol);
+                // What is only there for context does not need more.
+                let part = if symbol.context {
+                    Part::Sentence
+                } else {
+                    self.part()
+                };
+                // Where it is inside of the source code, that shows it already.
+                let is_inside = matches!(lang, SupportLang::Python)
+                    || lang == SupportLang::Elixir && symbol.kind == Kind::Module;
+                if !(is_inside && part == Part::All && self.opts.body) {
+                    symbol.doc = docs::of_symbol(lang, lines, symbol, part);
+                }
             }
             // The place of a use is already shown in full, unless it is longer.
             let (start, end) = symbol.lines;

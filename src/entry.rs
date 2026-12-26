@@ -74,7 +74,7 @@ pub struct Entry {
     pub symbols: Vec<Symbol>,
     /// Whether this is a file that was looked into, even if nothing was found.
     pub is_outlined: bool,
-    /// The first sentence of the documentation of the file, with `--doc`.
+    /// The documentation of the file, with `--doc` or `--docs`.
     pub doc: Option<String>,
     pub summary: Option<Summary>,
     /// What is inside of this but was left out for the sake of brevity.

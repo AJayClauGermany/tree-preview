@@ -187,10 +187,10 @@ fn add(symbols: &mut Vec<Symbol>, found: &Node, name: Option<&str>, source: &str
     if let Some(symbol) = container {
         // Mentions that the signature already shows are not repeated below it.
         if let Some(name) = name
-            && line == symbol.lines.0
-            && has_word(&symbol.signature, name)
+            && (symbol.first_line..=symbol.lines.0).contains(&line)
+            && has_word(&symbol.title(), name)
         {
-            mark(symbol, &range, source);
+            mark(symbol, line, &range, source);
         } else {
             add(&mut symbol.children, found, name, source);
         }
@@ -218,8 +218,10 @@ fn insert(
     let symbol = Symbol {
         kind: Kind::Match,
         name: name.to_owned(),
+        decorators: Vec::new(),
         signature,
         lines,
+        first_line: lines.0,
         children: Vec::new(),
         context: false,
         doc: None,
@@ -290,7 +292,7 @@ pub fn numbered_lines(source: &str, numbers: &[usize], wants_container: bool) ->
 
 /// Files a line under the innermost symbol that it is part of.
 pub fn add_line(symbols: &mut Vec<Symbol>, line: &Line, source: &str) {
-    let is_inside = |s: &Symbol| s.lines.0 <= line.number && line.number <= s.lines.1;
+    let is_inside = |s: &Symbol| s.first_line <= line.number && line.number <= s.lines.1;
     let container = symbols
         .iter_mut()
         .filter(|s| s.kind != Kind::Match && is_inside(s))
@@ -319,22 +321,25 @@ pub fn add_line(symbols: &mut Vec<Symbol>, line: &Line, source: &str) {
     let is_leaf = symbol.children.iter().all(|s| s.is_detail);
     if line.wants_container && is_leaf {
         symbol.matched = true;
-    } else if line.number == symbol.lines.0
-        && (line.is_numbered || symbol.signature.contains(&source[line.range.clone()]))
+    } else if line.number <= symbol.lines.0
+        && (line.is_numbered || symbol.title().contains(&source[line.range.clone()]))
     {
-        mark(symbol, &line.range, source);
+        mark(symbol, line.number, &line.range, source);
     } else {
         add_line(&mut symbol.children, line, source);
     }
 }
 
-/// Marks a symbol as found by the line that it starts on.
-fn mark(symbol: &mut Symbol, range: &Range<usize>, source: &str) {
+/// Marks a symbol as found by the line that it starts on, or that one of its
+/// decorators is on.
+fn mark(symbol: &mut Symbol, line: usize, range: &Range<usize>, source: &str) {
     symbol.matched = true;
     // What it is defined as is of interest too, like in any other use.
     let has_value = matches!(symbol.kind, Kind::Const | Kind::Var | Kind::Field);
-    if has_value && symbol.lines.0 == symbol.lines.1 {
-        symbol.signature = whole_line(source, range, false);
+    if has_value && symbol.lines == (line, line) {
+        let text = whole_line(source, range, false);
+        symbol.decorators.retain(|d| !text.contains(d));
+        symbol.signature = text;
     }
 }
 
