@@ -83,6 +83,15 @@ impl Renderer<'_> {
             write!(out, ",\"lines\":{lines},\"symbols\":[{names}]")?;
         }
 
+        if !entry.omitted.is_empty() {
+            let o = entry.omitted;
+            write!(
+                out,
+                ",\"omitted\":{{\"directories\":{},\"files\":{},\"symbols\":{}}}",
+                o.dirs, o.files, o.symbols
+            )?;
+        }
+
         if entry.children.is_empty() && entry.symbols.is_empty() && entry.error.is_none() {
             return write!(out, "}}");
         }
@@ -165,6 +174,11 @@ impl Renderer<'_> {
             symbol.lines.0,
             symbol.lines.1,
         )?;
+        if !symbol.decorators.is_empty() {
+            let decorators = symbol.decorators.iter().map(|d| string(d.as_bytes()));
+            let decorators: Vec<_> = decorators.collect();
+            write!(out, ",\"decorators\":[{}]", decorators.join(","))?;
+        }
         if symbol.context {
             write!(out, ",\"context\":true")?;
         }
@@ -173,6 +187,9 @@ impl Renderer<'_> {
         }
         if let Some(body) = &symbol.body {
             write!(out, ",\"body\":{}", string(body.join("\n").as_bytes()))?;
+        }
+        if symbol.omitted > 0 {
+            write!(out, ",\"omitted\":{}", symbol.omitted)?;
         }
         if !symbol.children.is_empty() {
             write!(out, ",\"contents\":[")?;

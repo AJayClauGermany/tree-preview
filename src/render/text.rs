@@ -4,7 +4,7 @@ use std::io::{self, Write};
 
 use super::{Renderer, join, trim_slashes};
 use crate::cli::Lines;
-use crate::entry::{Entry, FileType, Totals};
+use crate::entry::{Entry, FileType, Omitted, Totals};
 use crate::outline::{Kind, OutlineOptions, Symbol};
 use crate::sys;
 
@@ -154,10 +154,11 @@ impl Renderer<'_> {
         out: &mut impl Write,
         roots: &[Entry],
         totals: &Totals,
+        unlisted: &Omitted,
     ) -> io::Result<()> {
         if self.outline().is_some_and(|o| o.flat) {
             for root in roots {
-                flat(out, root, self.outline().is_some_and(|o| o.hide_lines))?;
+                self.flat(out, root, self.outline().is_some_and(|o| o.hide_lines))?;
             }
             return Ok(());
         }
@@ -173,9 +174,15 @@ impl Renderer<'_> {
             self.entry(out, root, path, b"", b"", &glyphs, true)?;
             self.children(out, root, path, &glyphs, &mut Vec::new())?;
         }
+        if !unlisted.is_empty() {
+            writeln!(out, "{}", and_more(unlisted))?;
+        }
         if !self.opts.no_report && !self.opts.dos {
             writeln!(out)?;
             self.report(out, totals)?;
+            if let Some(searched) = totals.searched_in_vain {
+                write!(out, ": no matches in {searched} searched files")?;
+            }
             writeln!(out)?;
         }
         Ok(())
@@ -207,6 +214,9 @@ impl Renderer<'_> {
         }
         if self.counts_symbols() {
             write!(out, ", {}", plural(totals.symbols, "symbol", "symbols"))?;
+            if totals.files_without_symbols {
+                write!(out, " in the files shown")?;
+            }
         }
         Ok(())
     }
@@ -219,12 +229,15 @@ impl Renderer<'_> {
         glyphs: &Glyphs,
         prefix: &mut Vec<u8>,
     ) -> io::Result<()> {
+        // Without anything next to it, it is part of the line of the entry.
+        let is_shortened = !entry.omitted.is_empty() && !entry.is_closed();
+        documentation(out, entry.doc.as_deref(), prefix)?;
         self.symbols(
             out,
             &entry.symbols,
             glyphs,
             prefix,
-            entry.children.is_empty(),
+            entry.children.is_empty() && !is_shortened,
         )?;
         // Windows lists files first, and draws lines to directories only.
         let files = if self.opts.dos {
@@ -233,7 +246,7 @@ impl Renderer<'_> {
             0
         };
         for (i, child) in entry.children.iter().enumerate() {
-            let is_last = i + 1 == entry.children.len();
+            let is_last = i + 1 == entry.children.len() && !is_shortened;
             let next = if is_last || i < files && files == entry.children.len() {
                 &glyphs.blank
             } else {
@@ -262,6 +275,11 @@ impl Renderer<'_> {
                 writeln!(out)?;
             }
             prefix.truncate(length);
+        }
+        if is_shortened {
+            out.write_all(prefix)?;
+            out.write_all(&glyphs.last)?;
+            writeln!(out, "{}", and_more(&entry.omitted))?;
         }
         Ok(())
     }
@@ -374,7 +392,10 @@ impl Renderer<'_> {
                 text += &format!(", +{} more", summary.names.len() - shown);
             }
         }
-        if let Some(doc) = &entry.doc {
+        if entry.is_closed() && !entry.omitted.is_empty() {
+            text += &format!("  [+{}]", entry.omitted);
+        }
+        if let Some(doc) = entry.doc.as_ref().filter(|doc| !doc.contains('\n')) {
             text += "  # ";
             text += doc;
         }
@@ -443,6 +464,36 @@ impl Renderer<'_> {
         }
     }
 
+    /// Prints one line per symbol, in the format of compilers and `grep -n`.
+    /// With `--summary`, it is one per file.
+    fn flat(&mut self, out: &mut impl Write, entry: &Entry, hide_lines: bool) -> io::Result<()> {
+        let mut path = Vec::new();
+        let shown = entry.path.as_os_str().as_encoded_bytes();
+        let shown = match shown {
+            [b'.', separator, rest @ ..] if sys::is_separator(*separator) => rest,
+            _ => shown,
+        };
+        escape(&mut path, shown, true, false, false);
+        if self.outline().is_some_and(|o| o.summary) {
+            let mut line = path.clone();
+            line.push(b':');
+            let meta = self.meta_block(entry);
+            if !meta.is_empty() {
+                line.push(b' ');
+                line.extend_from_slice(meta.trim_ascii_end());
+            }
+            self.describe(&mut line, entry);
+            line.push(b'\n');
+            out.write_all(&line)?;
+            documentation(out, entry.doc.as_deref(), INDENT)?;
+        }
+        flat_symbols(out, &path, &entry.symbols, "", hide_lines)?;
+        for child in &entry.children {
+            self.flat(out, child, hide_lines)?;
+        }
+        Ok(())
+    }
+
     /// `is_end` tells that nothing else follows on the same level.
     fn symbols(
         &self,
@@ -460,6 +511,8 @@ impl Renderer<'_> {
         };
         for (i, symbol) in symbols.iter().enumerate() {
             let is_last = is_end && i + 1 == symbols.len();
+            // What does not fit is mentioned last, or here if nothing does.
+            let is_shortened = symbol.omitted > 0 && !symbol.children.is_empty();
             let mut line = prefix.clone();
             line.extend_from_slice(if is_last {
                 &glyphs.last
@@ -467,17 +520,20 @@ impl Renderer<'_> {
                 &glyphs.middle
             });
             // Source text may contain escape sequences; do not let them through.
-            escape(&mut line, symbol.signature.as_bytes(), true, false, false);
+            escape(&mut line, symbol.title().as_bytes(), true, false, false);
             out.write_all(&line)?;
             if !hide_lines {
                 write!(out, "  {dim}[{}]{reset}", line_range(symbol))?;
             }
-            if let Some(doc) = &symbol.doc {
+            if let Some(doc) = symbol.doc.as_ref().filter(|doc| !doc.contains('\n')) {
                 let mut text = Vec::new();
                 escape(&mut text, doc.as_bytes(), true, false, false);
                 write!(out, "  {dim}# ")?;
                 out.write_all(&text)?;
                 write!(out, "{reset}")?;
+            }
+            if symbol.omitted > 0 && !is_shortened {
+                write!(out, "  [+{}]", omitted_symbols(symbol))?;
             }
             writeln!(out)?;
 
@@ -487,12 +543,30 @@ impl Renderer<'_> {
             } else {
                 &glyphs.vertical
             });
+            documentation(out, symbol.doc.as_deref(), prefix)?;
             body(out, symbol, prefix, hide_lines)?;
-            self.symbols(out, &symbol.children, glyphs, prefix, true)?;
+            self.symbols(out, &symbol.children, glyphs, prefix, !is_shortened)?;
+            if is_shortened {
+                out.write_all(prefix)?;
+                out.write_all(&glyphs.last)?;
+                writeln!(out, "{}", and_more(&omitted_symbols(symbol)))?;
+            }
             prefix.truncate(length);
         }
         Ok(())
     }
+}
+
+fn omitted_symbols(symbol: &Symbol) -> Omitted {
+    Omitted {
+        symbols: symbol.omitted,
+        ..Omitted::default()
+    }
+}
+
+/// Stands in for the rest of the entries on a level.
+fn and_more(omitted: &Omitted) -> String {
+    format!("... and {omitted} more")
 }
 
 /// `12`, or `12-34`.
@@ -502,6 +576,35 @@ fn line_range(symbol: &Symbol) -> String {
         start.to_string()
     } else {
         format!("{start}-{end}")
+    }
+}
+
+/// What documentation starts with if there is no tree that it is a part of.
+const INDENT: &[u8] = b"    ";
+
+/// Prints documentation of several lines, for `--docs`. A single line is next to
+/// what it is about instead.
+fn documentation(out: &mut impl Write, doc: Option<&str>, prefix: &[u8]) -> io::Result<()> {
+    let Some(doc) = doc.filter(|doc| doc.contains('\n')) else {
+        return Ok(());
+    };
+    for text in doc.lines() {
+        let mut line = prefix.to_vec();
+        escape_all_but_tabs(&mut line, text);
+        out.write_all(line.trim_ascii_end())?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn escape_all_but_tabs(line: &mut Vec<u8>, text: &str) {
+    for part in text.split_inclusive('\t') {
+        let (text, tab) = match part.strip_suffix('\t') {
+            Some(text) => (text, "\t"),
+            None => (part, ""),
+        };
+        escape(line, text.as_bytes(), true, false, false);
+        line.extend_from_slice(tab.as_bytes());
     }
 }
 
@@ -516,32 +619,15 @@ fn body(out: &mut impl Write, symbol: &Symbol, prefix: &[u8], hide_lines: bool) 
         if !hide_lines {
             line.extend_from_slice(format!("{number:width$}| ").as_bytes());
         }
-        for part in text.split_inclusive('\t') {
-            let (code, tab) = match part.strip_suffix('\t') {
-                Some(code) => (code, "\t"),
-                None => (part, ""),
-            };
-            escape(&mut line, code.as_bytes(), true, false, false);
-            line.extend_from_slice(tab.as_bytes());
-        }
+        escape_all_but_tabs(&mut line, text);
         line.push(b'\n');
         out.write_all(&line)?;
     }
-    Ok(())
-}
-
-/// Prints one line per symbol, in the format of compilers and `grep -n`.
-fn flat(out: &mut impl Write, entry: &Entry, hide_lines: bool) -> io::Result<()> {
-    let mut path = Vec::new();
-    let shown = entry.path.as_os_str().as_encoded_bytes();
-    let shown = match shown {
-        [b'.', separator, rest @ ..] if sys::is_separator(*separator) => rest,
-        _ => shown,
-    };
-    escape(&mut path, shown, true, false, false);
-    flat_symbols(out, &path, &entry.symbols, "", hide_lines)?;
-    for child in &entry.children {
-        flat(out, child, hide_lines)?;
+    let (start, end) = symbol.lines;
+    let shown = start + source.len();
+    if shown <= end {
+        out.write_all(prefix)?;
+        writeln!(out, "... and lines {shown}-{end}")?;
     }
     Ok(())
 }
@@ -560,12 +646,12 @@ fn flat_symbols(
                 line.extend_from_slice(format!(":{}", line_range(symbol)).as_bytes());
             }
             line.extend_from_slice(b": ");
-            escape(&mut line, symbol.signature.as_bytes(), true, false, false);
+            escape(&mut line, symbol.title().as_bytes(), true, false, false);
             if !parent.is_empty() {
                 let text = format!("  [in {parent}]");
                 escape(&mut line, text.as_bytes(), true, false, false);
             }
-            if let Some(doc) = &symbol.doc {
+            if let Some(doc) = symbol.doc.as_ref().filter(|doc| !doc.contains('\n')) {
                 escape(
                     &mut line,
                     format!("  # {doc}").as_bytes(),
@@ -576,6 +662,7 @@ fn flat_symbols(
             }
             line.push(b'\n');
             out.write_all(&line)?;
+            documentation(out, symbol.doc.as_deref(), INDENT)?;
             body(out, symbol, b"", hide_lines)?;
         }
         if symbol.kind != Kind::Match {

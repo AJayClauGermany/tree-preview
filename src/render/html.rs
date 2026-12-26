@@ -167,6 +167,9 @@ impl Renderer<'_> {
         if let Some(error) = &entry.error {
             line.extend_from_slice(format!("  [{error}]").as_bytes());
         }
+        if !entry.omitted.is_empty() {
+            line.extend_from_slice(format!("  [+{}]", entry.omitted).as_bytes());
+        }
         line.extend_from_slice(b"<br>\n");
         out.write_all(&line)
     }
@@ -189,7 +192,7 @@ fn html_symbols(
             &glyphs.middle
         })?;
         let (start, end) = symbol.lines;
-        let signature = escape(symbol.signature.as_bytes());
+        let signature = escape(symbol.title().as_bytes());
         writeln!(
             out,
             "<span class=\"SYMBOL\">{signature}  [{start}-{end}]</span><br>"

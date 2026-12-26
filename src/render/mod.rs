@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{Format, Lines, Options};
 use crate::color::Colors;
-use crate::entry::{Entry, FileType, Totals};
+use crate::entry::{Entry, FileType, Omitted, Totals};
 use crate::sys;
 use meta::Names;
 
@@ -45,13 +45,20 @@ impl<'o> Renderer<'o> {
         }
     }
 
-    pub fn render(&mut self, out: &mut impl Write, roots: &[Entry]) -> io::Result<()> {
-        let totals = Totals::of(roots);
+    /// `unlisted` is what `--limit` has left out at the top level, while the
+    /// totals are those of everything.
+    pub fn render(
+        &mut self,
+        out: &mut impl Write,
+        roots: &[Entry],
+        totals: &Totals,
+        unlisted: &Omitted,
+    ) -> io::Result<()> {
         match self.opts.format {
-            Format::Text => self.text(out, roots, &totals),
-            Format::Json => self.json(out, roots, &totals),
-            Format::Xml => self.xml(out, roots, &totals),
-            Format::Html => self.html(out, roots, &totals),
+            Format::Text => self.text(out, roots, totals, unlisted),
+            Format::Json => self.json(out, roots, totals),
+            Format::Xml => self.xml(out, roots, totals),
+            Format::Html => self.html(out, roots, totals),
         }
     }
 }

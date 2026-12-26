@@ -14,6 +14,9 @@ use super::{Kind, Node, Symbol, languages, last_line};
 /// it keeps generated or malicious files from exhausting the stack.
 const MAX_NESTING: usize = 200;
 
+/// Longer decorators are cut off. Some have whole tables as arguments.
+const MAX_DECORATOR: usize = 160;
+
 /// What to do with a syntax node.
 pub(super) enum Step<'t> {
     /// It defines these.
@@ -91,14 +94,24 @@ impl<'t> Def<'t> {
     }
 }
 
+/// Whether a node is a decorator, or whatever the language calls those. Where
+/// they count as modifiers, like in Java, they are part of the signature anyway.
+fn is_decorator(node: &Node) -> bool {
+    matches!(
+        node.kind().as_ref(),
+        "decorator" | "annotation" | "attribute_list" | "attribute_item"
+    )
+}
+
 /// Decorators are often child nodes of what they decorate; skip them.
 fn signature_start(node: &Node) -> usize {
     node.children()
         .find(|c| {
-            !matches!(
-                c.kind().as_ref(),
-                "decorator" | "comment" | "attribute_list" | "preproc_if_in_attribute_list"
-            )
+            !is_decorator(c)
+                && !matches!(
+                    c.kind().as_ref(),
+                    "comment" | "preproc_if_in_attribute_list"
+                )
         })
         .map_or(node.range().start, |c| c.range().start)
 }
@@ -112,9 +125,43 @@ pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn extract(lang: SupportLang, root: &Node, source: &str) -> Vec<Symbol> {
+/// Whether an attribute only matters to the compiler, or to those who read the
+/// code itself. Rust has a lot of these.
+fn is_minor(decorator: &str) -> bool {
+    let Some(text) = decorator.strip_prefix("#[") else {
+        return false;
+    };
+    let name = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next();
+    matches!(
+        name.unwrap_or_default(),
+        "allow"
+            | "automatically_derived"
+            | "cold"
+            | "deny"
+            | "diagnostic"
+            | "doc"
+            | "expect"
+            | "forbid"
+            | "inline"
+            | "must_use"
+            | "rustfmt"
+            | "stable"
+            | "track_caller"
+            | "warn"
+    ) || text.starts_with("rustc_")
+        || text.starts_with("cfg_attr(docsrs")
+}
+
+/// With `keep_minor`, decorators of little interest are shown too.
+pub fn extract(lang: SupportLang, root: &Node, source: &str, keep_minor: bool) -> Vec<Symbol> {
     let mut symbols = Vec::new();
-    let extractor = Extractor { lang, source };
+    let extractor = Extractor {
+        lang,
+        source,
+        keep_minor,
+    };
     extractor.children(root, None, None, 0, &mut symbols);
     symbols
 }
@@ -122,6 +169,7 @@ pub fn extract(lang: SupportLang, root: &Node, source: &str) -> Vec<Symbol> {
 struct Extractor<'s> {
     lang: SupportLang,
     source: &'s str,
+    keep_minor: bool,
 }
 
 impl Extractor<'_> {
@@ -139,7 +187,17 @@ impl Extractor<'_> {
             return;
         }
         let nesting = nesting + 1;
+        // Decorators may also be siblings of what comes after them.
+        let mut decorators = Vec::new();
         for child in node.named_children() {
+            if is_decorator(&child) {
+                decorators.push(child);
+                continue;
+            }
+            if child.kind().contains("comment") {
+                continue;
+            }
+            let decorators = std::mem::take(&mut decorators);
             let step = match self.lang {
                 SupportLang::Rust => rust(&child, owner),
                 SupportLang::Python => python(&child, owner),
@@ -153,7 +211,7 @@ impl Extractor<'_> {
             };
             match step {
                 Step::Continue(def) => {
-                    let symbol = self.symbol(def, wrapper, nesting);
+                    let symbol = self.symbol(def, &decorators, wrapper, nesting);
                     match out.last_mut() {
                         Some(last) if last.name == symbol.name => {
                             last.lines.1 = symbol.lines.1;
@@ -166,7 +224,7 @@ impl Extractor<'_> {
                 Step::Define(defs) => {
                     out.extend(
                         defs.into_iter()
-                            .map(|def| self.symbol(def, wrapper, nesting)),
+                            .map(|def| self.symbol(def, &decorators, wrapper, nesting)),
                     );
                 }
                 Step::Enter => self.children(&child, owner, None, nesting, out),
@@ -181,7 +239,14 @@ impl Extractor<'_> {
         }
     }
 
-    fn symbol<'t>(&self, def: Def<'t>, wrapper: Option<&Node<'t>>, nesting: usize) -> Symbol {
+    /// `decorators` are those in front of the definition.
+    fn symbol<'t>(
+        &self,
+        def: Def<'t>,
+        decorators: &[Node<'t>],
+        wrapper: Option<&Node<'t>>,
+        nesting: usize,
+    ) -> Symbol {
         let scope = wrapper.unwrap_or(&def.node);
         let mut head = def.head;
         let mut signature = def.signature;
@@ -211,21 +276,40 @@ impl Extractor<'_> {
             // Not that of the head, which may be on a line of its own.
             None => line_at(self.source, start.max(node.start), &def.node),
         };
+        let inner = def.node.children().filter(is_decorator);
+        let decorators: Vec<_> = decorators.iter().cloned().chain(inner).collect();
+        let outermost = decorators.first();
         Symbol {
             kind: def.kind,
             name: def.name,
+            decorators: self.decorators(&decorators),
             signature: text,
             lines: (first_line, last_line(&def.node)),
+            first_line: outermost.map_or(first_line, |d| first_line.min(d.start_pos().line() + 1)),
             children,
             context: false,
             doc: None,
             body: None,
+            omitted: 0,
             owner: def.owner,
             is_detail: def.is_detail,
-            extent: start.min(node.start)..node.end,
+            extent: outermost
+                .map_or(node.start, |d| d.range().start.min(node.start))
+                .min(start)..node.end,
             node,
             matched: false,
         }
+    }
+
+    fn decorators(&self, nodes: &[Node]) -> Vec<String> {
+        let texts = nodes.iter().map(|node| self.tidy(node, node.range()));
+        texts
+            .filter(|text| self.keep_minor || !is_minor(text))
+            .map(|text| match text.char_indices().nth(MAX_DECORATOR) {
+                Some((end, _)) => format!("{}…", &text[..end]),
+                None => text,
+            })
+            .collect()
     }
 
     /// The source text of `range` on one line, without comments or the

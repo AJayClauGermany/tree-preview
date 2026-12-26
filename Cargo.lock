@@ -690,6 +690,7 @@ dependencies = [
  "libc",
  "rayon",
  "regex",
+ "regex-syntax",
  "serde_json",
  "tempfile",
 ]

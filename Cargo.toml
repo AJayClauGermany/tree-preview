@@ -16,6 +16,7 @@ ast-grep-language = "0.51"
 ignore = "0.4"
 rayon = "1"
 regex = "1"
+regex-syntax = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -24,6 +25,7 @@ libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
+regex = "1"
 serde_json = "1"
 tempfile = "3"
 

@@ -82,11 +82,14 @@ impl Renderer<'_> {
         }
         self.xml_meta(out, entry)?;
         if let Some(doc) = &entry.doc {
-            write!(out, " doc=\"{}\"", escape(doc.as_bytes()))?;
+            write!(out, " doc=\"{}\"", attribute(doc))?;
         }
         if let Some(summary) = &entry.summary {
             let names = escape(summary.names.join(", ").as_bytes());
             write!(out, " lines=\"{}\" symbols=\"{names}\"", summary.lines)?;
+        }
+        if !entry.omitted.is_empty() {
+            write!(out, " omitted=\"{}\"", entry.omitted)?;
         }
         write!(out, ">")?;
         if let Some(error) = &entry.error {
@@ -160,11 +163,18 @@ impl Renderer<'_> {
             symbol.lines.0,
             symbol.lines.1,
         )?;
+        if !symbol.decorators.is_empty() {
+            let decorators = escape(symbol.decorators.join(" ").as_bytes());
+            write!(out, " decorators=\"{decorators}\"")?;
+        }
         if symbol.context {
             write!(out, " context=\"true\"")?;
         }
         if let Some(doc) = &symbol.doc {
-            write!(out, " doc=\"{}\"", escape(doc.as_bytes()))?;
+            write!(out, " doc=\"{}\"", attribute(doc))?;
+        }
+        if symbol.omitted > 0 {
+            write!(out, " omitted=\"{}\"", symbol.omitted)?;
         }
         write!(out, ">")?;
         if let Some(body) = &symbol.body {
@@ -179,6 +189,12 @@ impl Renderer<'_> {
         }
         write!(out, "</symbol>{newline}")
     }
+}
+
+/// Several lines of text as the value of an attribute, where parsers would
+/// otherwise turn them into one.
+fn attribute(text: &str) -> String {
+    escape(text.as_bytes()).replace('\n', "&#10;")
 }
 
 pub(super) fn escape(bytes: &[u8]) -> String {
